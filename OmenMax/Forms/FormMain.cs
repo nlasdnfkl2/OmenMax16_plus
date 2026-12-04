@@ -1,4 +1,4 @@
-﻿#nullable enable
+#nullable enable
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 using OmenMax16.Models;
@@ -137,6 +137,10 @@ public partial class FormMain : Form
     private bool _gpuCtgp = true;
     private byte _gpuDState = 1;
     private readonly PowerLimitService _powerLimitService = new();
+    private readonly GitHubUpdateService _updateService = new("nlasdnfkl2", "OmenMax16_plus");
+    private readonly OmenKeyService _omenKeyService = new();
+    private int _updateCheckBusy;
+    private bool _startupUpdateChecked;
 
     private readonly CancellationTokenSource _monitoringCts = new();
 
@@ -151,6 +155,7 @@ public partial class FormMain : Form
     private FormGameHud? _hud;
     private FormMediaHud? _mediaHud;
     private bool _isDarkTheme = false;
+    private bool _isPinnedOpen = false;
     private ToolStripMenuItem? _trayItemMediaHud;
     private CpuStatus _lastCpu = new();
     private GpuStatus _lastGpu = new();
@@ -212,6 +217,8 @@ public partial class FormMain : Form
     private int _amdUvOffset;
     private bool _tpp250AutoBalance = true;
     private int _tppCpuSimultaneousWatts;
+    private PCoreAffinityService _pCoreAffinity = null!;
+    private bool _isInitialSetupRequired;
 
     [DllImport("user32.dll")] private static extern ushort ReleaseCapture();
     [DllImport("user32.dll")] private static extern uint SendMessage(IntPtr hWnd, uint msg, uint wp, uint lp);
@@ -322,6 +329,8 @@ public partial class FormMain : Form
         if (!_fanSupported) _fanError = $"팬 인터페이스 미지원: {fanAvailabilityMessage}";
         LoadSavedCurves();
         InitPersistedSettings();
+        _pCoreAffinity = new PCoreAffinityService(_platform.IsAmd, _settings.ToServiceRules());
+        _pCoreAffinity.EnforceNow();
         Text = _platform.PlatformFamily;
         ClientSize = new Size(720, 560);
         MinimumSize = Size; MaximumSize = Size;
@@ -330,7 +339,7 @@ public partial class FormMain : Form
         ShowInTaskbar = true;
         AutoScaleMode = AutoScaleMode.None;
         KeyPreview = true;
-        BackColor = Color.FromArgb(7, 7, 10);
+        BackColor = Color.FromArgb(246, 247, 251);
 
         _webView = new WebView2 { Dock = DockStyle.Fill };
         Controls.Add(_webView);
@@ -351,11 +360,36 @@ public partial class FormMain : Form
         };
         Deactivate += (_, _) =>
         {
-            if (!_closing) Hide();
+            if (!_closing && !_isPinnedOpen) Hide();
         };
-        KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) { Hide(); e.Handled = true; } };
+        KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Escape && !_isPinnedOpen)
+            {
+                Hide();
+                e.Handled = true;
+            }
+        };
 
         CreateTray();
+
+        _omenKeyService.DiagnosticMessage += msg => AppSettingsStore.Log(msg);
+        _omenKeyService.OmenKeyPressed += () =>
+        {
+            if (_closing || IsDisposed) return;
+            try { BeginInvoke(new Action(ToggleFromOmenKey)); } catch { }
+        };
+        _omenKeyService.Start();
+    }
+
+    private void ToggleFromOmenKey()
+    {
+        if (Visible && ContainsFocus)
+        {
+            if (!_isPinnedOpen) Hide();
+            return;
+        }
+        OpenFromTray();
     }
 
     private async Task InitializeWebViewAsync()
@@ -372,7 +406,7 @@ public partial class FormMain : Form
                 if (IsDisposed || _webView.IsDisposed) return;
             }
 
-            _webView.DefaultBackgroundColor = Color.FromArgb(7, 7, 10);
+            _webView.DefaultBackgroundColor = _isDarkTheme ? Color.FromArgb(18, 20, 28) : Color.FromArgb(246, 247, 251);
             var core = _webView.CoreWebView2;
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.IsZoomControlEnabled = false;
@@ -389,8 +423,7 @@ public partial class FormMain : Form
             string webDir = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "web");
             bool localOk = System.IO.File.Exists(System.IO.Path.Combine(webDir, "tailwind.js"))
                         && System.IO.File.Exists(System.IO.Path.Combine(webDir, "react.production.min.js"))
-                        && System.IO.File.Exists(System.IO.Path.Combine(webDir, "react-dom.production.min.js"))
-                        && System.IO.File.Exists(System.IO.Path.Combine(webDir, "babel.min.js"));
+                        && System.IO.File.Exists(System.IO.Path.Combine(webDir, "react-dom.production.min.js"));
             if (localOk)
                 core.SetVirtualHostNameToFolderMapping("omenmax.local", webDir, CoreWebView2HostResourceAccessKind.Allow);
 
@@ -400,8 +433,7 @@ public partial class FormMain : Form
                 html = html
                     .Replace("https://cdn.tailwindcss.com", "https://omenmax.local/tailwind.js")
                     .Replace("https://unpkg.com/react@18/umd/react.production.min.js", "https://omenmax.local/react.production.min.js")
-                    .Replace("https://unpkg.com/react-dom@18/umd/react-dom.production.min.js", "https://omenmax.local/react-dom.production.min.js")
-                    .Replace("https://unpkg.com/@babel/standalone/babel.min.js", "https://omenmax.local/babel.min.js");
+                    .Replace("https://unpkg.com/react-dom@18/umd/react-dom.production.min.js", "https://omenmax.local/react-dom.production.min.js");
             }
             core.NavigateToString(html);
 
@@ -426,7 +458,66 @@ public partial class FormMain : Form
         {
             Debug.WriteLine($"WebView2 네비게이션 실패: {e.WebErrorStatus}");
             TriggerWebViewRecovery();
+            return;
         }
+
+        SendUIRefresh();
+
+        if (!_startupUpdateChecked)
+        {
+            _startupUpdateChecked = true;
+            TriggerGitHubUpdateCheck(initialDelayMs: 2500);
+        }
+    }
+
+    private void TriggerGitHubUpdateCheck(int initialDelayMs = 0)
+    {
+        if (_closing || IsDisposed) return;
+        if (Interlocked.CompareExchange(ref _updateCheckBusy, 1, 0) != 0) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (initialDelayMs > 0)
+                {
+                    await Task.Delay(initialDelayMs, _monitoringCts.Token);
+                }
+
+                var res = await _updateService.CheckForUpdateAsync(_monitoringCts.Token);
+                if (_closing || IsDisposed) return;
+
+                string releaseUrl = string.IsNullOrWhiteSpace(res.ReleasePageUrl)
+                    ? "https://github.com/nlasdnfkl2/OmenMax16_plus/releases"
+                    : res.ReleasePageUrl;
+
+                BeginInvoke(new Action(() =>
+                {
+                    if (_closing || IsDisposed) return;
+                    PostToWeb(new
+                    {
+                        cmd = "UPDATE_STATUS",
+                        success = res.Success,
+                        hasUpdate = res.HasUpdate,
+                        currentVersion = res.CurrentVersion,
+                        latestVersion = res.LatestVersion,
+                        releaseTitle = res.ReleaseTitle,
+                        releaseNotes = res.ReleaseNotes,
+                        releasePageUrl = releaseUrl,
+                        error = res.ErrorMessage ?? ""
+                    });
+                }));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                AppSettingsStore.Log($"업데이트 확인 실패: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _updateCheckBusy, 0);
+            }
+        });
     }
 
     private async void TriggerWebViewRecovery()
@@ -500,20 +591,228 @@ public partial class FormMain : Form
     private static string NormalizeCurveKind(string? kind) =>
         string.Equals(kind, "quiet", StringComparison.OrdinalIgnoreCase) ? "quiet" : "cool";
 
+    private object[] BuildRunningProcessPayloadArray()
+    {
+        var snapshots = _pCoreAffinity.GetRunningProcessSnapshots();
+        return snapshots.Select(s => (object)new
+        {
+            name = s.Name,
+            pid = s.Pid,
+            count = s.Count,
+            running = true,
+            coreType = string.IsNullOrWhiteSpace(s.CoreType) ? "All" : s.CoreType,
+            mode = s.Mode
+        }).ToArray();
+    }
+
+    private object[] BuildConfiguredRulesPayloadArray()
+    {
+        return _pCoreAffinity.GetConfiguredRules()
+            .Select(r => (object)new
+            {
+                processName = r.ProcessName + ".exe",
+                mode = PCoreAffinityService.ToWireMode(r.Mode)
+            })
+            .ToArray();
+    }
+
+    private void PostPCoreModalState()
+    {
+        _pCoreAffinity.EnforceNow();
+        var runningProcesses = BuildRunningProcessPayloadArray();
+        var rules = BuildConfiguredRulesPayloadArray();
+
+        PostToWeb(new
+        {
+            cmd = "OPEN_PCORE_MODAL",
+            runningProcesses,
+            processes = runningProcesses,
+            rules,
+            pCoreCount = _pCoreAffinity.PCoreCount,
+            eCoreCount = _pCoreAffinity.ECoreCount,
+            totalLogicalCores = _pCoreAffinity.TotalLogicalCores,
+            topologyLabel = _pCoreAffinity.TopologyLabel,
+            activePids = _pCoreAffinity.ActiveAppliedPids
+        });
+    }
+
     private void ProcessCommand(JsonElement root)
     {
         string cmd = root.TryGetProperty("cmd", out var cmdProp) ? cmdProp.GetString() ?? "" : "";
         switch (cmd)
         {
             case "DRAG_WINDOW": DragWindow(Handle); break;
-            case "CLOSE_WINDOW": Hide(); break;
+            case "CLOSE_WINDOW":
+                if (!_isPinnedOpen) Hide();
+                break;
             case "TOGGLE_HUD": ToggleHud(); break;
             case "TOGGLE_MEDIA_HUD": ToggleMediaHud(); break;
+            case "SET_PIN_STATE":
+                if (root.TryGetProperty("payload", out var pinPayload) &&
+                    (pinPayload.ValueKind == JsonValueKind.True || pinPayload.ValueKind == JsonValueKind.False))
+                {
+                    _isPinnedOpen = pinPayload.GetBoolean();
+                }
+                else if (root.TryGetProperty("pinned", out var pinProp) &&
+                    (pinProp.ValueKind == JsonValueKind.True || pinProp.ValueKind == JsonValueKind.False))
+                {
+                    _isPinnedOpen = pinProp.GetBoolean();
+                }
+                else
+                {
+                    _isPinnedOpen = !_isPinnedOpen;
+                }
+                TopMost = _isPinnedOpen;
+                SendUIRefresh();
+                break;
             case "SET_THEME":
                 bool nextDark = root.TryGetProperty("isDark", out var darkProp) && darkProp.ValueKind == JsonValueKind.True;
                 _isDarkTheme = nextDark;
+                if (_webView != null && !_webView.IsDisposed)
+                {
+                    _webView.DefaultBackgroundColor = nextDark ? Color.FromArgb(18, 20, 28) : Color.FromArgb(246, 247, 251);
+                }
                 _hud?.SetDarkTheme(nextDark);
                 _mediaHud?.SetDarkTheme(nextDark);
+                break;
+            case "CHECK_UPDATE":
+                TriggerGitHubUpdateCheck();
+                break;
+            case "OPEN_UPDATE_URL":
+                {
+                    string targetUrl = PayloadString(root);
+                    if (string.IsNullOrWhiteSpace(targetUrl) ||
+                        !targetUrl.StartsWith("https://github.com/nlasdnfkl2/OmenMax16_plus", StringComparison.OrdinalIgnoreCase))
+                    {
+                        targetUrl = "https://github.com/nlasdnfkl2/OmenMax16_plus/releases";
+                    }
+                    GitHubUpdateService.OpenReleasePage(targetUrl);
+                    break;
+                }
+            case "GET_PCORE_STATUS":
+                PostPCoreModalState();
+                break;
+            case "SET_PROCESS_AFFINITY":
+                if (root.TryGetProperty("payload", out var affProp) && affProp.ValueKind == JsonValueKind.Object)
+                {
+                    string procName = affProp.TryGetProperty("processName", out var pnProp) && pnProp.ValueKind == JsonValueKind.String
+                        ? (pnProp.GetString() ?? "")
+                        : (affProp.TryGetProperty("name", out var nmProp) && nmProp.ValueKind == JsonValueKind.String
+                            ? (nmProp.GetString() ?? "")
+                            : "");
+                    string wireMode = affProp.TryGetProperty("mode", out var mdProp) && mdProp.ValueKind == JsonValueKind.String
+                        ? (mdProp.GetString() ?? "all")
+                        : "all";
+
+                    if (_pCoreAffinity.SetProcessMode(procName, wireMode))
+                    {
+                        PersistSettings();
+                        PostPCoreModalState();
+                        SendUIRefresh();
+                    }
+                }
+                break;
+            case "SET_PCORE_PROCESSES":
+                if (root.TryGetProperty("payload", out var pcProp) &&
+                    pcProp.ValueKind == JsonValueKind.Object &&
+                    pcProp.TryGetProperty("processes", out var arrProp) &&
+                    arrProp.ValueKind == JsonValueKind.Array)
+                {
+                    var nextRules = new List<ProcessRuleEntry>();
+                    foreach (var item in arrProp.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            string? val = item.GetString();
+                            string norm = PCoreAffinityService.NormalizeProcessName(val);
+                            if (!string.IsNullOrEmpty(norm))
+                                nextRules.Add(new ProcessRuleEntry(norm, CoreAssignmentMode.PCoreOnly));
+                        }
+                        else if (item.ValueKind == JsonValueKind.Object)
+                        {
+                            string rawName = item.TryGetProperty("processName", out var pnp) && pnp.ValueKind == JsonValueKind.String
+                                ? (pnp.GetString() ?? "")
+                                : (item.TryGetProperty("name", out var nmp) && nmp.ValueKind == JsonValueKind.String ? (nmp.GetString() ?? "") : "");
+                            string rawMode = item.TryGetProperty("mode", out var mdp) && mdp.ValueKind == JsonValueKind.String
+                                ? (mdp.GetString() ?? "p")
+                                : "p";
+                            string norm = PCoreAffinityService.NormalizeProcessName(rawName);
+                            if (!string.IsNullOrEmpty(norm))
+                                nextRules.Add(new ProcessRuleEntry(norm, PCoreAffinityService.ParseWireMode(rawMode)));
+                        }
+                    }
+                    _pCoreAffinity.SetProcessRules(nextRules);
+                    _pCoreAffinity.EnforceNow();
+                    PersistSettings();
+                    PostPCoreModalState();
+                    SendUIRefresh();
+                }
+                break;
+            case "SAVE_INITIAL_SETUP":
+                if (root.TryGetProperty("payload", out var setupProp) && setupProp.ValueKind == JsonValueKind.Object)
+                {
+                    var cpuProf = _platform.CpuProfile;
+                    string presetName = setupProp.TryGetProperty("presetName", out var pnP) && pnP.ValueKind == JsonValueKind.String
+                        ? (pnP.GetString() ?? "균형 게임")
+                        : "균형 게임";
+                    int pl1 = setupProp.TryGetProperty("pl1", out var sPl1) && sPl1.TryGetInt32(out int sp1) ? sp1 : _cpuPl1Watts;
+                    int pl2 = setupProp.TryGetProperty("pl2", out var sPl2) && sPl2.TryGetInt32(out int sp2) ? sp2 : _cpuPl2Watts;
+                    int tau = setupProp.TryGetProperty("tau", out var sTau) && sTau.TryGetInt32(out int stv) ? stv : _cpuTauSeconds;
+                    bool tppAuto = setupProp.TryGetProperty("tppAutoBalance", out var sTpp) &&
+                        (sTpp.ValueKind == JsonValueKind.True || sTpp.ValueKind == JsonValueKind.False)
+                        ? sTpp.GetBoolean()
+                        : _tpp250AutoBalance;
+                    int tppCpuW = setupProp.TryGetProperty("tppCpuWatts", out var sTppW) && sTppW.TryGetInt32(out int stw)
+                        ? stw
+                        : _tppCpuSimultaneousWatts;
+                    bool gpuCtgp = setupProp.TryGetProperty("gpuCtgp", out var sCtgp) &&
+                        (sCtgp.ValueKind == JsonValueKind.True || sCtgp.ValueKind == JsonValueKind.False)
+                        ? sCtgp.GetBoolean()
+                        : _gpuCtgp;
+                    bool gpuDb = setupProp.TryGetProperty("gpuDynamicBoost", out var sDb) &&
+                        (sDb.ValueKind == JsonValueKind.True || sDb.ValueKind == JsonValueKind.False)
+                        ? sDb.GetBoolean()
+                        : _gpuDynamicBoost;
+
+                    _cpuPl1Watts = Math.Clamp(pl1, cpuProf.MinWatts, cpuProf.MaxPl1Watts);
+                    _cpuPl2Watts = Math.Clamp(Math.Max(pl2, _cpuPl1Watts), cpuProf.MinWatts, cpuProf.MaxPl2Watts);
+                    _cpuTauSeconds = Math.Clamp(tau, 1, 56);
+                    _tpp250AutoBalance = tppAuto;
+                    _tppCpuSimultaneousWatts = Math.Clamp(tppCpuW, cpuProf.TppCpuMinWatts, _platform.EffectiveTppCpuMaxWatts);
+                    _isInitialSetupRequired = false;
+
+                    lock (_settingsLock)
+                    {
+                        _settings.InitialSetupCompleted = true;
+                        _settings.InitialPresetName = presetName;
+                    }
+                    FirstRunSetupService.MarkSetupCompleted(presetName);
+                    PersistSettings();
+
+                    int snapPl1 = _cpuPl1Watts, snapPl2 = _cpuPl2Watts, snapTau = _cpuTauSeconds, snapTppCpu = _tppCpuSimultaneousWatts, snapUv = _amdUvOffset;
+                    bool snapTppAuto = _tpp250AutoBalance;
+                    bool isAmd = _platform.IsAmd;
+
+                    _ = Task.Run(() =>
+                    {
+                        if (isAmd)
+                        {
+                            AmdCpuTuningService.ApplyPowerLimits(snapPl1, snapPl2, false, snapTppAuto, snapTppCpu, snapUv);
+                            _lastCpuTuningStatus = AmdCpuTuningService.StatusMessage;
+                        }
+                        else
+                        {
+                            IntelCpuTuningService.ApplyTuning(snapPl1, snapPl2, snapTau, false, snapTppAuto, snapTppCpu);
+                            _lastCpuTuningStatus = IntelCpuTuningService.StatusMessage;
+                        }
+                    });
+
+                    if (_platform.HasDiscreteGpu || GpuPowerEnforcer.IsGpuPresent())
+                    {
+                        HandleSetGpuPower(gpuCtgp, gpuDb, _gpuDState);
+                    }
+                    SendUIRefresh();
+                }
                 break;
             case "OPEN_CPU_POWER":
             case "OPEN_CPU_UV":
@@ -830,14 +1129,14 @@ public partial class FormMain : Form
     private void InitPersistedSettings()
     {
         AppSettings s = AppSettingsStore.Load();
+        _isInitialSetupRequired = !s.InitialSetupCompleted && FirstRunSetupService.IsSetupRequired();
 
         if (s.SessionActive)
         {
             bool systemForced = WasSystemForceShutdownSince(s.LastActiveUtc);
             AppSettingsStore.Log(systemForced
-                ? $"이전 세션이 비정상 종료되었고 시스템 강제 종료가 감지되어 설정을 초기화합니다 (마지막 활동: {s.LastActiveUtc:u})."
-                : $"이전 세션이 비정상 종료되었지만 시스템 강제 종료는 없어 설정을 유지합니다 (마지막 활동: {s.LastActiveUtc:u}).");
-            if (systemForced) s.ResetTuning();
+                ? $"이전 세션이 비정상 종료되었고 시스템 강제 종료가 감지되었습니다 (마지막 활동: {s.LastActiveUtc:u}) — 설정을 유지합니다."
+                : $"이전 세션이 비정상 종료되었으나 설정을 유지합니다 (마지막 활동: {s.LastActiveUtc:u}).");
         }
 
         s.Normalize();
@@ -896,6 +1195,10 @@ public partial class FormMain : Form
             _settings.GpuClockCapMhz = _gpuClockCapMhz ?? 0;
             _settings.GpuCtgpEnabled = _gpuCtgp;
             _settings.GpuDynamicBoostEnabled = _gpuDynamicBoost;
+            if (_pCoreAffinity != null)
+            {
+                _settings.ApplyFromServiceRules(_pCoreAffinity.GetConfiguredRules());
+            }
             _settings.LastActiveUtc = DateTime.UtcNow;
             _settings.SessionActive = !markCleanExit;
             _settings.Normalize();
@@ -917,17 +1220,17 @@ public partial class FormMain : Form
                 using var searcher = new ManagementObjectSearcher(wql);
                 foreach (ManagementBaseObject _ in searcher.Get()) { found = true; break; }
             });
-            if (!task.Wait(8000))
+            if (!task.Wait(4000))
             {
-                AppSettingsStore.Log("시스템 로그 조회 시간 초과 → 안전을 위해 초기화");
-                return true;
+                AppSettingsStore.Log("시스템 로그 조회 시간 초과 → 설정 유지");
+                return false;
             }
             return found;
         }
         catch (Exception ex)
         {
-            AppSettingsStore.Log($"시스템 로그 조회 실패 → 안전을 위해 초기화: {ex.Message}");
-            return true;
+            AppSettingsStore.Log($"시스템 로그 조회 실패 → 설정 유지: {ex.Message}");
+            return false;
         }
     }
 
@@ -1043,6 +1346,7 @@ public partial class FormMain : Form
                 }
 
                 FpsMonitorService.Tick();
+                _pCoreAffinity?.EnforceNow();
                 HandlePowerStateAutoTransition(_lastBattery.IsAcConnected);
 
                 if (isGpuActive) QueueGpuLimitIfAwake();
@@ -1227,6 +1531,9 @@ public partial class FormMain : Form
         bool tppActive = _platform.IsAmd ? AmdCpuTuningService.IsTppActive : IntelCpuTuningService.IsTpp250Active;
         string tuningStatus = _platform.IsAmd ? AmdCpuTuningService.StatusMessage : IntelCpuTuningService.StatusMessage;
 
+        var runningProcesses = _pCoreAffinity != null ? BuildRunningProcessPayloadArray() : Array.Empty<object>();
+        var configuredRules = _pCoreAffinity != null ? BuildConfiguredRulesPayloadArray() : Array.Empty<object>();
+
         return new
         {
             cpu = new
@@ -1263,8 +1570,9 @@ public partial class FormMain : Form
             battery = new { percent = snap.BatteryPercent, watts = snap.BatteryWatts, charging = snap.BatteryCharging },
             ui = new
             {
+                isPinned = _isPinnedOpen,
                 cpuVendor = _platform.PlatformKey,
-                platformFamily = _platform.PlatformFamily,
+                platformFamily = FormatHeaderTitle(_platform.PlatformFamily),
                 maxTppWatts = _platform.MaxTppWatts,
                 maxGpuWatts = _platform.GpuProfile.MaxWatts,
                 gpuMinWatts = _platform.GpuProfile.MinWatts,
@@ -1298,7 +1606,16 @@ public partial class FormMain : Form
                 tpp250AutoBalance = _tpp250AutoBalance,
                 tppCpuWatts = _tppCpuSimultaneousWatts,
                 tpp250Active = tppActive,
-                cpuTuningStatus = tuningStatus
+                cpuTuningStatus = tuningStatus,
+                pCoreCount = _pCoreAffinity?.PCoreCount ?? 0,
+                eCoreCount = _pCoreAffinity?.ECoreCount ?? 0,
+                totalLogicalCores = _pCoreAffinity?.TotalLogicalCores ?? Environment.ProcessorCount,
+                pCoreTopologyLabel = _pCoreAffinity?.TopologyLabel ?? "",
+                runningProcesses,
+                pCoreProcesses = configuredRules,
+                pCoreRules = configuredRules,
+                pCoreActivePids = _pCoreAffinity?.ActiveAppliedPids ?? 0,
+                isInitialSetupRequired = _isInitialSetupRequired
             }
         };
     }
@@ -1859,7 +2176,7 @@ public partial class FormMain : Form
         tm.Opening += (_, _) => UpdateTrayChecks();
 
         _tray = new NotifyIcon { Icon = SystemIcons.Application, Text = _platform.PlatformFamily, ContextMenuStrip = tm, Visible = true };
-        _tray.MouseClick += (_, ea) => { if (ea.Button == MouseButtons.Left) { if (Visible) Hide(); else OpenFromTray(); } };
+        _tray.MouseClick += (_, ea) => { if (ea.Button == MouseButtons.Left) { if (Visible && !_isPinnedOpen) Hide(); else OpenFromTray(); } };
     }
 
     private void UpdateTrayChecks()
@@ -1887,7 +2204,17 @@ public partial class FormMain : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!_closing && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
+        if (!_closing && e.CloseReason == CloseReason.UserClosing)
+        {
+            if (_isPinnedOpen)
+            {
+                e.Cancel = true;
+                return;
+            }
+            e.Cancel = true;
+            Hide();
+            return;
+        }
         _closing = true;
         _sessionTimer?.Dispose();
         PersistSettings(markCleanExit: true);
@@ -1895,6 +2222,8 @@ public partial class FormMain : Form
         IntelCpuTuningService.Shutdown();
         AmdCpuTuningService.Shutdown();
         _monitoringCts.Cancel();
+        _omenKeyService.Dispose();
+        _updateService.Dispose();
 
         _hud?.Close();
         _hud = null;
@@ -1920,6 +2249,20 @@ public partial class FormMain : Form
         _biosTransport.ResetConnection(); _tray?.Dispose(); base.OnFormClosing(e);
     }
 
+    private static string FormatHeaderTitle(string? rawTitle)
+    {
+        if (string.IsNullOrWhiteSpace(rawTitle)) return "OMEN MAX 16";
+        string trimmed = rawTitle.Trim();
+        const string anchor = "OMEN MAX 16";
+        int idx = trimmed.IndexOf(anchor, StringComparison.OrdinalIgnoreCase);
+        if (idx >= 0)
+        {
+            return trimmed.Substring(idx, anchor.Length).ToUpperInvariant();
+        }
+        int sepIdx = trimmed.IndexOfAny(new[] { '-', '|', '/', '(' });
+        return (sepIdx > 0 ? trimmed[..sepIdx] : trimmed).Trim().ToUpperInvariant();
+    }
+
     private string GetHtmlContent()
     {
         var htmlPath = Path.Combine(AppContext.BaseDirectory, "Forms", "Form.html");
@@ -1932,6 +2275,12 @@ public partial class FormMain : Form
         if (File.Exists(devPath))
         {
             return File.ReadAllText(devPath, System.Text.Encoding.UTF8);
+        }
+
+        var devPath3 = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, @"..\..\..\Forms\Form.html"));
+        if (File.Exists(devPath3))
+        {
+            return File.ReadAllText(devPath3, System.Text.Encoding.UTF8);
         }
 
         throw new FileNotFoundException($"Form.html 파일을 찾을 수 없습니다: {htmlPath}");

@@ -129,7 +129,7 @@ public sealed class HardwareCombinedMonitoringService : IDisposable
                         float? gTemp = FindSensorValue(gSensors, SensorType.Temperature, "GPU Core", "Core");
                         float? gUsage = FindSensorValue(gSensors, SensorType.Load, "GPU Core", "Core", "D3D");
                         float? gClock = NormalizeClockMHz(FindSensorValue(gSensors, SensorType.Clock, "GPU Core", "Core"));
-                        float? gPower = NormalizeGpuPowerWatts(FindSensorValue(gSensors, SensorType.Power, "GPU Package", "GPU Power", "GPU Core", "Power"));
+                        float? gPower = NormalizeGpuPowerWatts(FindGpuPowerSensorValue(gSensors));
 
                         if (hardware.HardwareType == HardwareType.GpuNvidia && !gTemp.HasValue && !gUsage.HasValue && !gClock.HasValue && (gPower ?? 0f) <= 0.1f)
                             continue;
@@ -668,6 +668,41 @@ public sealed class HardwareCombinedMonitoringService : IDisposable
         return candidates.FirstOrDefault(c => c.HardwareType == HardwareType.GpuNvidia && (c.UsagePercent >= 1.0f || c.CoreClockMHz >= 150f))
             ?? candidates.FirstOrDefault(c => c.HardwareType == HardwareType.GpuNvidia)
             ?? candidates.First();
+    }
+
+    private static float? FindGpuPowerSensorValue(IEnumerable<ISensor> sensors)
+    {
+        var powerSensors = sensors
+            .Where(x => x.SensorType == SensorType.Power && x.Value.HasValue)
+            .ToList();
+
+        if (powerSensors.Count == 0) return null;
+
+        // 1순위: GPU 패키지 / 보드 전체 전력
+        var packageSensor = powerSensors.FirstOrDefault(x =>
+            x.Name.Equals("GPU Package", StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Equals("GPU Power", StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Contains("Package", StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Contains("Total Board", StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Contains("Board Power", StringComparison.OrdinalIgnoreCase));
+        if (packageSensor != null) return packageSensor.Value;
+
+        // 2순위: "Power" 포함하되 코어/메모리/레일 세부 센서 제외
+        var generalPower = powerSensors.FirstOrDefault(x =>
+            x.Name.Contains("Power", StringComparison.OrdinalIgnoreCase) &&
+            !x.Name.Contains("Core", StringComparison.OrdinalIgnoreCase) &&
+            !x.Name.Contains("Memory", StringComparison.OrdinalIgnoreCase) &&
+            !x.Name.Contains("FB", StringComparison.OrdinalIgnoreCase) &&
+            !x.Name.Contains("Rail", StringComparison.OrdinalIgnoreCase));
+        if (generalPower != null) return generalPower.Value;
+
+        // 3순위: 코어 전력 폴백
+        var corePower = powerSensors.FirstOrDefault(x =>
+            x.Name.Contains("GPU Core", StringComparison.OrdinalIgnoreCase) ||
+            x.Name.Equals("Core", StringComparison.OrdinalIgnoreCase));
+        if (corePower != null) return corePower.Value;
+
+        return powerSensors.Max(x => x.Value);
     }
 
     private static float? FindSensorValue(IEnumerable<ISensor> sensors, SensorType type, params string[] names)

@@ -1,14 +1,25 @@
 ﻿#nullable enable
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 
 namespace OmenMax16.Services;
 
+public sealed class ProcessAffinityRule
+{
+    public string ProcessName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// "p" (P코어만 할당), "e" (E코어만 할당), "all" (전체 코어)
+    /// </summary>
+    public string Mode { get; set; } = "p";
+}
+
 /// <summary>
-/// HP OMEN MAX 16 하드웨어 모델(Intel / AMD + RTX 50 시리즈)별 전력 제한 설정 저장소.
-/// 초기 생성 및 정규화 시 HardwarePlatformDetector.Current 프로파일의 하한/상한/기본값을 적용합니다.
+/// HP OMEN MAX 16 하드웨어 모델(Intel / AMD + RTX 50 시리즈)별 전력 제한 및 초기/코어 설정 저장소.
 /// </summary>
 public sealed class AppSettings
 {
@@ -43,10 +54,15 @@ public sealed class AppSettings
     public int AmdFastWatts { get; set; } = DefaultAmdFastWatts;
     public int AmdSlowWatts { get; set; } = DefaultAmdSlowWatts;
 
-    // ── 공통 GPU / 세션 설정 ─────────────────────────────────────────
+    // ── 공통 GPU / P-코어 / 초기 설정 / 세션 설정 ──────────────────
     public int GpuClockCapMhz { get; set; } = 0;
     public bool GpuCtgpEnabled { get; set; } = true;
     public bool GpuDynamicBoostEnabled { get; set; } = true;
+
+    public List<string> PcoreProcessNames { get; set; } = new();
+    public List<ProcessAffinityRule> ProcessAffinityRules { get; set; } = new();
+    public bool InitialSetupCompleted { get; set; }
+    public string InitialPresetName { get; set; } = "균형 게임";
 
     public bool SessionActive { get; set; }
     public DateTime LastActiveUtc { get; set; } = DateTime.MinValue;
@@ -126,7 +142,112 @@ public sealed class AppSettings
         }
 
         if (GpuClockCapMhz != 0) GpuClockCapMhz = Math.Clamp(GpuClockCapMhz, 1200, 2800);
+
+        PcoreProcessNames ??= new List<string>();
+        ProcessAffinityRules ??= new List<ProcessAffinityRule>();
+        SyncAffinityRulesAndLegacyList();
+
+        if (string.IsNullOrWhiteSpace(InitialPresetName))
+            InitialPresetName = "균형 게임";
     }
+
+    /// <summary>
+    /// ProcessAffinityRules와 레거시 PcoreProcessNames를 서로 동기화합니다.
+    /// </summary>
+    public void SyncAffinityRulesAndLegacyList()
+    {
+        var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in ProcessAffinityRules)
+        {
+            string norm = NormalizeExeName(r.ProcessName);
+            if (string.IsNullOrEmpty(norm)) continue;
+            string mode = NormalizeMode(r.Mode);
+            if (mode == "all")
+                merged.Remove(norm);
+            else
+                merged[norm] = mode;
+        }
+
+        foreach (var legacy in PcoreProcessNames)
+        {
+            string norm = NormalizeExeName(legacy);
+            if (string.IsNullOrEmpty(norm)) continue;
+            if (!merged.ContainsKey(norm))
+                merged[norm] = "p";
+        }
+
+        ProcessAffinityRules = merged
+            .OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(k => new ProcessAffinityRule { ProcessName = k.Key, Mode = k.Value })
+            .ToList();
+
+        PcoreProcessNames = merged
+            .Where(k => k.Value == "p")
+            .Select(k => k.Key)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public void UpsertProcessAffinityRule(string? processName, string? mode)
+    {
+        string norm = NormalizeExeName(processName);
+        if (string.IsNullOrEmpty(norm)) return;
+
+        string normMode = NormalizeMode(mode);
+        ProcessAffinityRules ??= new List<ProcessAffinityRule>();
+        ProcessAffinityRules.RemoveAll(x => string.Equals(NormalizeExeName(x.ProcessName), norm, StringComparison.OrdinalIgnoreCase));
+
+        if (normMode != "all")
+        {
+            ProcessAffinityRules.Add(new ProcessAffinityRule
+            {
+                ProcessName = norm,
+                Mode = normMode
+            });
+        }
+
+        SyncAffinityRulesAndLegacyList();
+    }
+
+    public List<ProcessRuleEntry> ToServiceRules()
+    {
+        SyncAffinityRulesAndLegacyList();
+        return ProcessAffinityRules
+            .Select(r => new ProcessRuleEntry(r.ProcessName, PCoreAffinityService.ParseWireMode(r.Mode)))
+            .ToList();
+    }
+
+    public void ApplyFromServiceRules(IEnumerable<ProcessRuleEntry> rules)
+    {
+        ProcessAffinityRules = rules
+            .Where(r => r.Mode != CoreAssignmentMode.All)
+            .Select(r => new ProcessAffinityRule
+            {
+                ProcessName = NormalizeExeName(r.ProcessName),
+                Mode = PCoreAffinityService.ToWireMode(r.Mode)
+            })
+            .Where(r => !string.IsNullOrEmpty(r.ProcessName))
+            .ToList();
+
+        SyncAffinityRulesAndLegacyList();
+    }
+
+    public static string NormalizeExeName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string s = raw.Trim();
+        if (!s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            s += ".exe";
+        return s;
+    }
+
+    public static string NormalizeMode(string? mode) => (mode ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "p" or "pcore" or "p-core" or "p_only" => "p",
+        "e" or "ecore" or "e-core" or "e_only" => "e",
+        _ => "all"
+    };
 }
 
 public static class AppSettingsStore
@@ -135,32 +256,53 @@ public static class AppSettingsStore
     private static readonly string Dir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OmenMax16");
     private static readonly string FilePath = Path.Combine(Dir, "settings.json");
+    private static readonly string BackupPath = Path.Combine(Dir, "settings.bak.json");
     private static readonly string LogPath = Path.Combine(Dir, "settings.log");
-    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
 
     public static AppSettings Load()
     {
         lock (Sync)
         {
-            try
+            AppSettings? loaded = TryLoadFromFile(FilePath);
+            if (loaded is not null)
             {
-                if (File.Exists(FilePath))
-                {
-                    var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), Options);
-                    if (s is not null)
-                    {
-                        s.Normalize();
-                        return s;
-                    }
-                }
+                loaded.Normalize();
+                return loaded;
             }
-            catch (Exception ex)
+
+            AppSettings? backup = TryLoadFromFile(BackupPath);
+            if (backup is not null)
             {
-                Log($"설정 읽기 실패: {ex.Message}");
+                Log("기본 settings.json 읽기 실패로 백업(settings.bak.json)에서 복구합니다.");
+                backup.Normalize();
+                Save(backup);
+                return backup;
             }
+
             var fresh = new AppSettings();
             fresh.Normalize();
             return fresh;
+        }
+    }
+
+    private static AppSettings? TryLoadFromFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return null;
+            string json = File.ReadAllText(path);
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            return JsonSerializer.Deserialize<AppSettings>(json, Options);
+        }
+        catch (Exception ex)
+        {
+            Log($"설정 읽기 실패 ({Path.GetFileName(path)}): {ex.Message}");
+            return null;
         }
     }
 
@@ -170,10 +312,18 @@ public static class AppSettingsStore
         {
             try
             {
+                s.Normalize();
                 Directory.CreateDirectory(Dir);
+                string serialized = JsonSerializer.Serialize(s, Options);
                 string temp = FilePath + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(s, Options));
+                File.WriteAllText(temp, serialized);
                 File.Move(temp, FilePath, true);
+
+                try
+                {
+                    File.WriteAllText(BackupPath, serialized);
+                }
+                catch { }
             }
             catch (Exception ex)
             {
