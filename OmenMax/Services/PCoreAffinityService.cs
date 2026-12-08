@@ -99,9 +99,19 @@ public sealed class PCoreAffinityService : IDisposable
     public static string NormalizeProcessName(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
-        string trimmed = raw.Trim();
-        if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        string trimmed = raw.Trim().Trim('"');
+
+        int slashIdx = trimmed.LastIndexOfAny(new[] { '\\', '/' });
+        if (slashIdx >= 0 && slashIdx + 1 < trimmed.Length)
+        {
+            trimmed = trimmed[(slashIdx + 1)..];
+        }
+
+        while (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+        {
             trimmed = trimmed[..^4];
+        }
+
         return trimmed.Trim();
     }
 
@@ -127,6 +137,7 @@ public sealed class PCoreAffinityService : IDisposable
         lock (_sync)
         {
             return _rules.Values
+                .Where(x => x.Mode != CoreAssignmentMode.All)
                 .OrderBy(x => x.ProcessName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
@@ -157,12 +168,29 @@ public sealed class PCoreAffinityService : IDisposable
         {
             string norm = NormalizeProcessName(rule.ProcessName);
             if (string.IsNullOrEmpty(norm)) continue;
-            next[norm] = new ProcessRuleEntry(norm, rule.Mode);
+
+            if (rule.Mode == CoreAssignmentMode.All)
+            {
+                next.Remove(norm);
+            }
+            else
+            {
+                next[norm] = new ProcessRuleEntry(norm, rule.Mode);
+            }
         }
 
+        List<string> removedProcesses;
         lock (_sync)
         {
+            removedProcesses = _rules.Keys
+                .Where(existing => !next.ContainsKey(existing))
+                .ToList();
             _rules = next;
+        }
+
+        foreach (string removed in removedProcesses)
+        {
+            ApplyRuleToProcessName(removed, CoreAssignmentMode.All);
         }
     }
 
@@ -202,7 +230,9 @@ public sealed class PCoreAffinityService : IDisposable
                 _activeAppliedPidCount = 0;
                 return;
             }
-            snapshot = _rules.Values.ToList();
+            snapshot = _rules.Values
+                .Where(r => r.Mode != CoreAssignmentMode.All)
+                .ToList();
         }
 
         int appliedCount = 0;
@@ -524,10 +554,7 @@ public sealed class PCoreAffinityService : IDisposable
                     try
                     {
                         SetThreadAffinityMask(hThread, maskPtr);
-                        if (mode != CoreAssignmentMode.All)
-                        {
-                            SetThreadPriority(hThread, threadPrio);
-                        }
+                        SetThreadPriority(hThread, threadPrio);
                     }
                     finally
                     {
