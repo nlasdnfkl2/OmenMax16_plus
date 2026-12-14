@@ -8,6 +8,7 @@
     <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
     <style>
         :root {
+            --font-scale: 1;
             --bg-canvas: #f6f7fb;
             --text-main: #1e2433;
             --card-bg: rgba(255, 255, 255, 0.9);
@@ -30,6 +31,8 @@
             --thumb-ring: rgba(196, 181, 233, 0.5);
             --range-track: #e2e8f0;
             --rgb-bar: linear-gradient(90deg, #93c5fd 0%, #99f6e4 50%, #d8b4fe 100%);
+            --resize-dash: #7c3aed;
+            --resize-glow: rgba(124, 58, 237, 0.18);
         }
 
         html[data-theme="dark"] {
@@ -55,10 +58,38 @@
             --thumb-ring: rgba(159, 133, 232, 0.28);
             --range-track: #252a3b;
             --rgb-bar: linear-gradient(90deg, #5b8fb9 0%, #569e8a 50%, #8c6bb1 100%);
+            --resize-dash: #a78bfa;
+            --resize-glow: rgba(167, 139, 250, 0.22);
+        }
+
+        /* 창 크기에 비례해 글자 크기 스케일링 (App의 ResizeObserver에서 --font-scale 갱신) */
+        .text-\[6\.5px\]  { font-size: calc(6.5px * var(--font-scale)) !important; }
+        .text-\[7px\]    { font-size: calc(7px * var(--font-scale)) !important; }
+        .text-\[7\.5px\]  { font-size: calc(7.5px * var(--font-scale)) !important; }
+        .text-\[8px\]    { font-size: calc(8px * var(--font-scale)) !important; }
+        .text-\[8\.5px\]  { font-size: calc(8.5px * var(--font-scale)) !important; }
+        .text-\[9px\]    { font-size: calc(9px * var(--font-scale)) !important; }
+        .text-\[9\.5px\]  { font-size: calc(9.5px * var(--font-scale)) !important; }
+        .text-\[10px\]   { font-size: calc(10px * var(--font-scale)) !important; }
+        .text-\[10\.5px\] { font-size: calc(10.5px * var(--font-scale)) !important; }
+        .text-\[11px\]   { font-size: calc(11px * var(--font-scale)) !important; }
+        .text-\[11\.5px\] { font-size: calc(11.5px * var(--font-scale)) !important; }
+        .text-\[14\.5px\] { font-size: calc(14.5px * var(--font-scale)) !important; }
+        .text-\[15px\]   { font-size: calc(15px * var(--font-scale)) !important; }
+        .text-\[19px\]   { font-size: calc(19px * var(--font-scale)) !important; }
+
+        html, body, #root {
+            width: 100%;
+            height: 100%;
+            min-height: 100vh;
+            box-sizing: border-box;
         }
 
         body {
             margin: 0;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
             overflow: hidden;
             background-color: var(--bg-canvas);
             color: var(--text-main);
@@ -68,6 +99,12 @@
         }
         .drag-region { -webkit-app-region: drag; }
         .no-drag { -webkit-app-region: no-drag; }
+
+        .resize-active-frame {
+            border: 3px dashed var(--resize-dash) !important;
+            box-shadow: inset 0 0 0 1px var(--resize-glow), 0 0 0 1px var(--resize-glow);
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        }
 
         input[type=range]::-webkit-slider-thumb {
             -webkit-appearance: none;
@@ -83,7 +120,6 @@
             transform: scale(1.15);
         }
 
-        /* 굵은 전력 조절 슬라이더 */
         input[type=range].power-range {
             -webkit-appearance: none;
             appearance: none;
@@ -306,6 +342,12 @@
             opacity: 1;
             transform: translateY(-1px) scale(1.06);
         }
+        .top-icon-btn.is-active {
+            background-color: var(--btn-active-bg);
+            border-color: var(--btn-active-border);
+            color: var(--btn-active-text);
+            opacity: 1;
+        }
 
         @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
@@ -357,6 +399,29 @@
       'use strict';
       var e = React.createElement;
 
+      var BASE_LOGICAL_WIDTH = 468;
+      var WINDOW_SCALE = 1.0;
+
+      function hasWebView() {
+        return !!(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function');
+      }
+
+      function sendCmd(cmd, payload) {
+        if (!hasWebView()) return;
+        var msg = { cmd: cmd };
+        if (payload !== undefined && payload !== null) {
+          msg.payload = payload;
+          if (typeof payload === 'object' && !Array.isArray(payload)) {
+            Object.keys(payload).forEach(function (k) {
+              if (!(k in msg)) msg[k] = payload[k];
+            });
+          }
+        }
+        window.chrome.webview.postMessage(msg);
+      }
+
+      window.__omenSendCmd = sendCmd;
+
       function numOr(v, fallback) {
         var n = Number(v);
         return (v != null && v !== '' && Number.isFinite(n)) ? n : fallback;
@@ -382,6 +447,19 @@
           if (obj[k] !== undefined && obj[k] !== null) return obj[k];
         }
         return fallback;
+      }
+
+      function unwrapMessageData(evData) {
+        if (!evData || typeof evData !== 'object') return null;
+        if (evData.payload && typeof evData.payload === 'object' && !Array.isArray(evData.payload) && !evData.cpu && !evData.ui) {
+          return Object.assign({}, evData.payload, evData, {
+            cmd: evData.cmd || evData.type || evData.payload.cmd
+          });
+        }
+        if (!evData.cmd && evData.type) {
+          return Object.assign({}, evData, { cmd: evData.type });
+        }
+        return evData;
       }
 
       function svgIcon(className, children, vb) {
@@ -502,6 +580,14 @@
         return svgIcon(p.className, [
           e('path', { key: 1, d: 'M12 17v5' }),
           e('path', { key: 2, d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' })
+        ]);
+      };
+
+      var IconFreeResize = function (p) {
+        return svgIcon(p.className, [
+          e('line', { key: 1, x1: 5, y1: 5, x2: 19, y2: 19 }),
+          e('polyline', { key: 2, points: '11 5 5 5 5 11' }),
+          e('polyline', { key: 3, points: '13 19 19 19 19 13' })
         ]);
       };
 
@@ -1066,7 +1152,7 @@
         var spinSeconds = Math.min(2.2, Math.max(0.4, 2.2 - pctNum * 0.02));
         var iconBg = p.spinning ? (p.isDark ? 'bg-[#25293b] ' + p.colorClass : 'bg-violet-100/90 ' + p.colorClass) : (p.isDark ? 'bg-[#151822] text-slate-600' : 'bg-[#f1f4f9] text-[#94a3b8]');
         var syncCls = p.isDark ? 'text-emerald-300 bg-[#1b2e2a] border border-emerald-700/50' : 'text-emerald-700 bg-emerald-100 border border-emerald-300/80';
-        return e(GlassCard, { isDark: p.isDark, className: 'flex-1 px-2.5 py-2 flex items-center gap-2', delay: p.delay },
+        return e(GlassCard, { isDark: p.isDark, className: 'flex-1 h-full px-2.5 py-2 flex items-center gap-2', delay: p.delay },
           e('div', { className: 'flex items-center gap-2 min-w-0' }, [
             e('div', { key: 1, className: 'p-1.5 rounded-full shrink-0 transition-all duration-300 ' + iconBg },
               e('span', { className: 'inline-flex ' + (p.spinning ? 'fan-spin' : ''), style: p.spinning ? { animationDuration: spinSeconds + 's' } : undefined },
@@ -1092,7 +1178,7 @@
         var arrowAlign = (p.align === 'left') ? 'left-4' : ((p.align === 'right') ? 'right-4' : 'left-1/2 -translate-x-1/2');
         var glassCls = p.isDark ? 'shadow-[0_14px_34px_rgba(0,0,0,0.5)]' : 'backdrop-blur-[28px] shadow-[0_12px_36px_rgba(100,116,139,0.2)]';
         return e('div', {
-          className: 'absolute bottom-full mb-2 ' + alignClass + ' z-50 no-drag',
+          className: 'absolute bottom-full mb-2 ' + alignClass + ' z-50 no-drag max-w-[calc(100vw-24px)]',
           style: { width: p.width ? p.width : 284 },
           onMouseDown: function (ev) { ev.stopPropagation(); },
           onClick: function (ev) { ev.stopPropagation(); }
@@ -1129,8 +1215,8 @@
       }
 
       var FAN_MODES = [
-        { key: 'auto',   label: 'AUTO',  lightText: 'text-[#3730a3]',   darkText: 'text-violet-200',   lightThumb: 'bg-white border-[#c7d2fe] shadow-xs', darkThumb: 'bg-[#2b2642] border-[#594b87]' },
         { key: 'quiet',  label: 'QUIET', lightText: 'text-emerald-700', darkText: 'text-emerald-300',  lightThumb: 'bg-emerald-100 border-emerald-300',  darkThumb: 'bg-[#1c2e29] border-[#3d6b5d]' },
+        { key: 'auto',   label: 'AUTO',  lightText: 'text-[#3730a3]',   darkText: 'text-violet-200',   lightThumb: 'bg-white border-[#c7d2fe] shadow-xs', darkThumb: 'bg-[#2b2642] border-[#594b87]' },
         { key: 'custom', label: 'COOL',  lightText: 'text-sky-700',     darkText: 'text-sky-300',      lightThumb: 'bg-sky-100 border-sky-300',          darkThumb: 'bg-[#1b2938] border-[#3e6385]' }
       ];
 
@@ -1204,6 +1290,13 @@
         var pinState = React.useState(false);
         var isPinned = pinState[0], setIsPinned = pinState[1];
 
+        var resizeUnlockedState = React.useState(false);
+        var resizeUnlocked = resizeUnlockedState[0], setResizeUnlocked = resizeUnlockedState[1];
+        var resizeUnlockedRef = React.useRef(resizeUnlocked);
+        resizeUnlockedRef.current = resizeUnlocked;
+
+        var reportSizeRef = React.useRef(null);
+
         var statsState = React.useState({
           cpu: { usage: 0, fps: null, temp: 0, clock: 0, power: 0, voltage: null, name: '', shortName: '' },
           gpu: { active: false, usage: 0, temp: 0, clock: 0, power: 0, name: '', shortName: '' },
@@ -1211,6 +1304,7 @@
           battery: { percent: 80, watts: 0, charging: false },
           ui: {
             isPinned: false,
+            resizeUnlocked: false,
             powerProfile: 'balanced',
             activePresetLabel: 'BALANCED',
             presetSummaries: { efficient: '', balanced: '', performance: '' },
@@ -1249,6 +1343,12 @@
           }
         });
         var stats = statsState[0], setStats = statsState[1];
+
+        var latestUiRef = React.useRef(stats.ui);
+        latestUiRef.current = stats.ui;
+
+        var refreshDropdownState = React.useState(false);
+        var refreshDropdownOpen = refreshDropdownState[0], setRefreshDropdownOpen = refreshDropdownState[1];
 
         var spec = resolveHardwareProfile(stats);
         var specRef = React.useRef(spec);
@@ -1365,21 +1465,27 @@
 
         var infoModalState = React.useState({
           open: false,
-          lang: 'ko' // 'ko' | 'en'
+          lang: 'ko'
         });
         var infoModal = infoModalState[0], setInfoModal = infoModalState[1];
 
-        function sendCmd(cmd, payload) {
-          if (window.chrome && window.chrome.webview) {
-            window.chrome.webview.postMessage({ cmd: cmd, payload: (payload != null) ? payload : null });
+        function openExternalLink(url) {
+          if (hasWebView()) {
+            sendCmd('OPEN_EXTERNAL_URL', { url: url });
+          } else {
+            window.open(url, '_blank', 'noopener,noreferrer');
           }
         }
 
-        function openExternalLink(url) {
-          if (window.chrome && window.chrome.webview) {
-            window.chrome.webview.postMessage({ cmd: 'OPEN_EXTERNAL_URL', payload: url });
-          } else {
-            window.open(url, '_blank', 'noopener,noreferrer');
+        function triggerCurveEditor(kindMode) {
+          var targetKind = (kindMode === 'quiet') ? 'quiet' : 'cool';
+          sendCmd(targetKind === 'quiet' ? 'OPEN_QUIET_CURVE' : 'OPEN_CUSTOM_CURVE', { kind: targetKind });
+          if (typeof window.__omenOpenCurveModal === 'function') {
+            window.__omenOpenCurveModal({
+              kind: targetKind,
+              isDefault: false,
+              points: { cpu: [], gpu: [] }
+            });
           }
         }
 
@@ -1420,26 +1526,79 @@
           '※ 본 국문 번역본은 이해를 돕기 위한 참고용이며, 법적 효력은 영문 원본을 기준으로 합니다.';
 
         React.useEffect(function () {
-          var el = appRootRef.current;
-          if (!el || typeof ResizeObserver === 'undefined') return;
-          var lastH = 0;
-          function reportSize() {
-            var rect = el.getBoundingClientRect();
-            var h = Math.ceil(rect.height);
-            if (h > 0 && Math.abs(h - lastH) >= 1) {
-              lastH = h;
-              sendCmd('RESIZE_WINDOW', { width: 468, height: h });
-            }
+          document.documentElement.style.zoom = '1';
+        }, []);
+
+        React.useEffect(function () {
+          function updateFontScale() {
+            var el = appRootRef.current;
+            var w = (el && el.clientWidth) ? el.clientWidth : (window.innerWidth || BASE_LOGICAL_WIDTH);
+            var h = (el && el.clientHeight) ? el.clientHeight : (window.innerHeight || 520);
+            var wRatio = w / BASE_LOGICAL_WIDTH;
+            var hRatio = h / 500;
+            var scale = clampNum(Math.min(wRatio * 1.0, (wRatio * 0.7 + hRatio * 0.3)), 0.9, 1.45);
+            document.documentElement.style.setProperty('--font-scale', scale.toFixed(3));
           }
-          reportSize();
-          var ro = new ResizeObserver(reportSize);
-          ro.observe(el);
-          window.addEventListener('resize', reportSize);
+          updateFontScale();
+          var ro = (typeof ResizeObserver !== 'undefined' && appRootRef.current)
+            ? new ResizeObserver(updateFontScale)
+            : null;
+          if (ro) ro.observe(appRootRef.current);
+          window.addEventListener('resize', updateFontScale);
           return function () {
-            ro.disconnect();
-            window.removeEventListener('resize', reportSize);
+            if (ro) ro.disconnect();
+            window.removeEventListener('resize', updateFontScale);
           };
         }, []);
+
+        React.useEffect(function () {
+          var el = appRootRef.current;
+          if (!el || typeof ResizeObserver === 'undefined') return;
+          var lastW = 0;
+          var lastH = 0;
+          function reportSize(force) {
+            if (resizeUnlockedRef.current) return;
+            var rect = el.getBoundingClientRect();
+            var baseH = Math.max(
+              rect.height || 0,
+              window.innerHeight || 0
+            );
+            var w = Math.round(BASE_LOGICAL_WIDTH * WINDOW_SCALE);
+            var h = Math.ceil(baseH * WINDOW_SCALE);
+            if (h > 0 && ((force && lastW === 0 && lastH === 0) || Math.abs(w - lastW) >= 1 || Math.abs(h - lastH) >= 1)) {
+              lastW = w;
+              lastH = h;
+              sendCmd('RESIZE_WINDOW', { width: w, height: h, scale: WINDOW_SCALE });
+            }
+          }
+          reportSizeRef.current = reportSize;
+          reportSize(true);
+          var ro = new ResizeObserver(function () { reportSize(false); });
+          ro.observe(el);
+          var onWinResize = function () { reportSize(false); };
+          window.addEventListener('resize', onWinResize);
+          return function () {
+            ro.disconnect();
+            window.removeEventListener('resize', onWinResize);
+          };
+        }, []);
+
+        function toggleResizeLock() {
+          var nextUnlocked = !resizeUnlockedRef.current;
+          resizeUnlockedRef.current = nextUnlocked;
+          setResizeUnlocked(nextUnlocked);
+          setStats(function (prev) {
+            return Object.assign({}, prev, {
+              ui: Object.assign({}, prev.ui, { resizeUnlocked: nextUnlocked })
+            });
+          });
+          sendCmd('TOGGLE_RESIZE_LOCK', { resizeUnlocked: nextUnlocked, scale: WINDOW_SCALE });
+          if (!nextUnlocked && reportSizeRef.current) {
+            requestAnimationFrame(function () {
+              reportSizeRef.current(true);
+            });
+          }
+        }
 
         function requestUpdateCheck(openDialog) {
           setUpdateModal(function (u) {
@@ -1458,15 +1617,17 @@
           setStats(function (prev) {
             return Object.assign({}, prev, { ui: Object.assign({}, prev.ui, { isPinned: next }) });
           });
-          sendCmd('SET_PIN_STATE', next);
+          sendCmd('SET_PIN_STATE', { isPinned: next, pinned: next });
         }
 
         function openInitialSetupWithSpec(curSpec, curUi) {
+          var srcUi = curUi || latestUiRef.current || {};
           var preset = curSpec.cpuPresets[2] || curSpec.cpuPresets[0];
-          var p1 = clampNum(numOr(curUi.cpuPl1Watts, preset.pl1), curSpec.cpuMinW, curSpec.cpuPl1MaxW);
-          var p2 = clampNum(numOr(curUi.cpuPl2Watts, preset.pl2), p1, curSpec.cpuPl2MaxW);
-          var tc = clampNum(numOr(curUi.tppCpuWatts, preset.tppCpu), curSpec.tppCpuMinW, curSpec.tppCpuMaxW);
-          var tppVal = (curUi.tpp250AutoBalance != null) ? !!curUi.tpp250AutoBalance : preset.tpp;
+          var p1 = clampNum(numOr(srcUi.cpuPl1Watts, preset.pl1), curSpec.cpuMinW, curSpec.cpuPl1MaxW);
+          var p2 = clampNum(numOr(srcUi.cpuPl2Watts, preset.pl2), p1, curSpec.cpuPl2MaxW);
+          var tc = clampNum(numOr(srcUi.tppCpuWatts, preset.tppCpu), curSpec.tppCpuMinW, curSpec.tppCpuMaxW);
+          var tppVal = (srcUi.tpp250AutoBalance != null) ? !!srcUi.tpp250AutoBalance : preset.tpp;
+          setRefreshDropdownOpen(false);
           setCpuPowerModal(function (m) { return m.open ? Object.assign({}, m, { open: false }) : m; });
           setGpuModal(function (g) { return g.open ? Object.assign({}, g, { open: false }) : g; });
           setPriorityModal(function (p) { return p.open ? Object.assign({}, p, { open: false, openMenuFor: null }) : p; });
@@ -1477,19 +1638,19 @@
             presetIdx: 2,
             pl1: p1,
             pl2: p2,
-            tau: clampNum(numOr(curUi.cpuTauSeconds, preset.tau), 1, 56),
+            tau: clampNum(numOr(srcUi.cpuTauSeconds, preset.tau), 1, 56),
             tppAutoBalance: tppVal,
             tppCpu: tc,
-            gpuCtgp: (curUi.gpuCtgp != null) ? !!curUi.gpuCtgp : true,
-            gpuDynamicBoost: (curUi.gpuDynamicBoost != null) ? !!curUi.gpuDynamicBoost : true,
-            gpuClockCap: numOr(curUi.gpuClockCap, 0),
-            autoStartTaskScheduler: !!curUi.autoStartTaskScheduler
+            gpuCtgp: (srcUi.gpuCtgp != null) ? !!srcUi.gpuCtgp : true,
+            gpuDynamicBoost: (srcUi.gpuDynamicBoost != null) ? !!srcUi.gpuDynamicBoost : true,
+            gpuClockCap: numOr(srcUi.gpuClockCap, 0),
+            autoStartTaskScheduler: !!srcUi.autoStartTaskScheduler
           });
         }
 
         React.useEffect(function () {
           document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-          if (window.chrome && window.chrome.webview) {
+          if (hasWebView()) {
             window.chrome.webview.postMessage({
               cmd: 'SET_THEME',
               isDark: isDark,
@@ -1500,6 +1661,7 @@
 
         React.useEffect(function () {
           function onClosePopovers() {
+            setRefreshDropdownOpen(false);
             setCpuPowerModal(function (m) { return m.open ? Object.assign({}, m, { open: false }) : m; });
             setGpuModal(function (g) { return g.open ? Object.assign({}, g, { open: false }) : g; });
             setPriorityModal(function (p) { return p.openMenuFor ? Object.assign({}, p, { openMenuFor: null }) : p; });
@@ -1509,176 +1671,188 @@
         }, []);
 
         React.useEffect(function () {
-          if (window.chrome && window.chrome.webview) {
-            var handler = function (ev) {
-              var d = ev.data;
-              if (!d) return;
-              var curSpec = specRef.current;
-              if (d.cmd === 'OPEN_INITIAL_SETUP') {
-                openInitialSetupWithSpec(curSpec, d.ui || stats.ui);
-              } else if (d.cmd === 'UPDATE_STATUS') {
-                setUpdateModal(function (prev) {
-                  return Object.assign({}, prev, {
-                    checking: false,
-                    checked: true,
-                    success: !!d.success,
-                    hasUpdate: !!d.hasUpdate,
-                    currentVersion: d.currentVersion || prev.currentVersion,
-                    latestVersion: d.latestVersion || prev.latestVersion,
-                    releaseTitle: d.releaseTitle || '',
-                    releaseNotes: d.releaseNotes || '',
-                    releasePageUrl: d.releasePageUrl || 'https://github.com/nlasdnfkl2/OmenMax16_plus/releases',
-                    error: d.error || ''
-                  });
-                });
-              } else if (d.cmd === 'OPEN_PCORE_MODAL' || d.cmd === 'OPEN_PROCESS_PRIORITY_MODAL') {
-                setStats(function (prev) {
-                  var runningArr = Array.isArray(d.runningProcesses) ? d.runningProcesses : (Array.isArray(prev.ui.runningProcesses) ? prev.ui.runningProcesses : []);
-                  var rulesArr = Array.isArray(d.rules) ? d.rules : (Array.isArray(d.processes) ? d.processes : (Array.isArray(prev.ui.pCoreProcesses) ? prev.ui.pCoreProcesses : []));
+          if (!hasWebView()) return;
+          var handler = function (ev) {
+            var d = unwrapMessageData(ev.data);
+            if (!d) return;
+            var curSpec = specRef.current;
 
-                  var serverRuleMap = {};
+            if (d.cmd === 'SET_THEME') {
+              var themeDark = (typeof d.isDark === 'boolean') ? d.isDark : (d.theme === 'dark');
+              setIsDark(themeDark);
+            } else if (d.cmd === 'OPEN_INITIAL_SETUP') {
+              openInitialSetupWithSpec(curSpec, d.ui || latestUiRef.current);
+            } else if (d.cmd === 'UPDATE_STATUS') {
+              setUpdateModal(function (prev) {
+                return Object.assign({}, prev, {
+                  checking: false,
+                  checked: true,
+                  success: (d.success !== undefined) ? !!d.success : true,
+                  hasUpdate: !!d.hasUpdate,
+                  currentVersion: d.currentVersion || prev.currentVersion,
+                  latestVersion: d.latestVersion || prev.latestVersion,
+                  releaseTitle: d.releaseTitle || '',
+                  releaseNotes: d.releaseNotes || '',
+                  releasePageUrl: d.releasePageUrl || 'https://github.com/nlasdnfkl2/OmenMax16_plus/releases',
+                  error: d.error || ''
+                });
+              });
+            } else if (d.cmd === 'OPEN_PCORE_MODAL' || d.cmd === 'OPEN_PROCESS_PRIORITY_MODAL' || d.cmd === 'PCORE_STATUS') {
+              setStats(function (prev) {
+                var runningArr = Array.isArray(d.runningProcesses) ? d.runningProcesses : (Array.isArray(prev.ui.runningProcesses) ? prev.ui.runningProcesses : []);
+                var rulesArr = Array.isArray(d.rules) ? d.rules : (Array.isArray(d.processes) ? d.processes : (Array.isArray(d.pCoreProcesses) ? d.pCoreProcesses : prev.ui.pCoreProcesses));
+
+                var serverRuleMap = {};
+                if (Array.isArray(rulesArr)) {
                   rulesArr.forEach(function (r) {
                     if (!r) return;
                     var rn = normalizeProcName((typeof r === 'string') ? r : pickProp(r, ['processName', 'ProcessName', 'name', 'Name'], ''));
                     var rm = (typeof r === 'string') ? 'p' : normalizeRuleMode(pickProp(r, ['mode', 'Mode', 'coreMode', 'CoreMode'], 'p'));
                     if (rn && rm !== 'all') serverRuleMap[rn.toLowerCase()] = rm;
                   });
-                  Object.keys(pinnedModesRef.current).forEach(function (k) {
-                    var srvMode = serverRuleMap[k] || 'all';
-                    if (srvMode === pinnedModesRef.current[k]) {
-                      delete pinnedModesRef.current[k];
-                    }
-                  });
-
-                  var mergedRules = buildMergedRulesFromUiAndPinned(rulesArr);
-                  setPriorityModal(function (pm) {
-                    return {
-                      open: true,
-                      search: pm.open ? pm.search : '',
-                      customName: pm.open ? pm.customName : '',
-                      openMenuFor: null,
-                      rows: mergePinnedModes(buildRunningProcessRows(runningArr, mergedRules))
-                    };
-                  });
-
-                  return Object.assign({}, prev, {
-                    ui: Object.assign({}, prev.ui, {
-                      pCoreCount: (d.pCoreCount != null) ? d.pCoreCount : prev.ui.pCoreCount,
-                      eCoreCount: (d.eCoreCount != null) ? d.eCoreCount : prev.ui.eCoreCount,
-                      totalLogicalCores: (d.totalLogicalCores != null) ? d.totalLogicalCores : prev.ui.totalLogicalCores,
-                      pCoreTopologyLabel: (d.topologyLabel != null) ? d.topologyLabel : prev.ui.pCoreTopologyLabel,
-                      pCoreActivePids: (d.activePids != null) ? d.activePids : prev.ui.pCoreActivePids,
-                      runningProcesses: runningArr,
-                      pCoreProcesses: mergedRules
-                    })
-                  });
+                }
+                Object.keys(pinnedModesRef.current).forEach(function (k) {
+                  var srvMode = serverRuleMap[k] || 'all';
+                  if (srvMode === pinnedModesRef.current[k]) {
+                    delete pinnedModesRef.current[k];
+                  }
                 });
-              } else if (d.cmd === 'OPEN_CPU_POWER_MODAL' || d.cmd === 'OPEN_UV_MODAL') {
-                var rawP1 = (d.pl1 != null) ? d.pl1 : d.cpuPl1Watts;
-                var rawP2 = (d.pl2 != null) ? d.pl2 : d.cpuPl2Watts;
-                var rawTau = (d.tau != null) ? d.tau : d.cpuTauSeconds;
-                var rawUv = (d.amdUvOffset != null) ? d.amdUvOffset : numOr(stats.ui.amdUvOffset, 0);
-                var rawTpp = (d.tpp250AutoBalance != null) ? d.tpp250AutoBalance : d.tppAutoBalance;
-                var rawTppCpu = (d.tppCpuWatts != null) ? d.tppCpuWatts : d.tppCpu;
 
-                var modalSpec = resolveHardwareProfile({
-                  cpu: stats.cpu,
-                  gpu: stats.gpu,
-                  ui: Object.assign({}, stats.ui, {
-                    cpuVendor: d.cpuVendor || stats.ui.cpuVendor,
-                    cpuMinWatts: d.cpuMinWatts || stats.ui.cpuMinWatts,
-                    cpuMaxPl1Watts: d.cpuMaxPl1Watts || stats.ui.cpuMaxPl1Watts,
-                    cpuMaxPl2Watts: d.cpuMaxPl2Watts || stats.ui.cpuMaxPl2Watts,
-                    tppCpuMinWatts: d.tppCpuMinWatts || stats.ui.tppCpuMinWatts,
-                    tppCpuMaxWatts: d.tppCpuMaxWatts || stats.ui.tppCpuMaxWatts,
-                    maxTppWatts: d.maxTppWatts || stats.ui.maxTppWatts
+                var mergedRules = buildMergedRulesFromUiAndPinned(rulesArr);
+                setPriorityModal(function (pm) {
+                  return {
+                    open: (d.cmd === 'PCORE_STATUS') ? pm.open : true,
+                    search: pm.open ? pm.search : '',
+                    customName: pm.open ? pm.customName : '',
+                    openMenuFor: null,
+                    rows: mergePinnedModes(buildRunningProcessRows(runningArr, mergedRules))
+                  };
+                });
+
+                return Object.assign({}, prev, {
+                  ui: Object.assign({}, prev.ui, {
+                    pCoreCount: (d.pCoreCount != null) ? d.pCoreCount : prev.ui.pCoreCount,
+                    eCoreCount: (d.eCoreCount != null) ? d.eCoreCount : prev.ui.eCoreCount,
+                    totalLogicalCores: (d.totalLogicalCores != null) ? d.totalLogicalCores : prev.ui.totalLogicalCores,
+                    pCoreTopologyLabel: (d.topologyLabel != null) ? d.topologyLabel : (d.pCoreTopologyLabel != null ? d.pCoreTopologyLabel : prev.ui.pCoreTopologyLabel),
+                    pCoreActivePids: (d.activePids != null) ? d.activePids : (d.pCoreActivePids != null ? d.pCoreActivePids : prev.ui.pCoreActivePids),
+                    runningProcesses: runningArr,
+                    pCoreProcesses: mergedRules
                   })
                 });
+              });
+            } else if (d.cmd === 'OPEN_CPU_POWER_MODAL' || d.cmd === 'OPEN_UV_MODAL') {
+              var curUi = latestUiRef.current || {};
+              var rawP1 = (d.pl1 != null) ? d.pl1 : d.cpuPl1Watts;
+              var rawP2 = (d.pl2 != null) ? d.pl2 : d.cpuPl2Watts;
+              var rawTau = (d.tau != null) ? d.tau : d.cpuTauSeconds;
+              var rawUv = (d.amdUvOffset != null) ? d.amdUvOffset : numOr(curUi.amdUvOffset, 0);
+              var rawTpp = (d.tpp250AutoBalance != null) ? d.tpp250AutoBalance : d.tppAutoBalance;
+              var rawTppCpu = (d.tppCpuWatts != null) ? d.tppCpuWatts : d.tppCpu;
 
-                var p1 = clampNum(numOr(rawP1, modalSpec.cpuPresets[2].pl1), modalSpec.cpuMinW, modalSpec.cpuPl1MaxW);
-                var p2 = clampNum(numOr(rawP2, modalSpec.cpuPresets[2].pl2), p1, modalSpec.cpuPl2MaxW);
-                var tc = clampNum(numOr(rawTppCpu, modalSpec.cpuPresets[2].tppCpu), modalSpec.tppCpuMinW, modalSpec.tppCpuMaxW);
-                setStats(function (prev) {
-                  return Object.assign({}, prev, {
-                    ui: Object.assign({}, prev.ui, {
-                      cpuVendor: d.cpuVendor || prev.ui.cpuVendor,
-                      cpuMinWatts: d.cpuMinWatts || prev.ui.cpuMinWatts,
-                      cpuMaxPl1Watts: d.cpuMaxPl1Watts || prev.ui.cpuMaxPl1Watts,
-                      cpuMaxPl2Watts: d.cpuMaxPl2Watts || prev.ui.cpuMaxPl2Watts,
-                      tppCpuMinWatts: d.tppCpuMinWatts || prev.ui.tppCpuMinWatts,
-                      tppCpuMaxWatts: d.tppCpuMaxWatts || prev.ui.tppCpuMaxWatts,
-                      maxTppWatts: d.maxTppWatts || prev.ui.maxTppWatts,
-                      amdUvOffset: clampNum(numOr(rawUv, 0), -30, 0),
-                      cpuTuningStatus: d.status || prev.ui.cpuTuningStatus
-                    })
-                  });
+              var modalSpec = resolveHardwareProfile({
+                cpu: stats.cpu,
+                gpu: stats.gpu,
+                ui: Object.assign({}, curUi, {
+                  cpuVendor: d.cpuVendor || curUi.cpuVendor,
+                  cpuMinWatts: d.cpuMinWatts || curUi.cpuMinWatts,
+                  cpuMaxPl1Watts: d.cpuMaxPl1Watts || curUi.cpuMaxPl1Watts,
+                  cpuMaxPl2Watts: d.cpuMaxPl2Watts || curUi.cpuMaxPl2Watts,
+                  tppCpuMinWatts: d.tppCpuMinWatts || curUi.tppCpuMinWatts,
+                  tppCpuMaxWatts: d.tppCpuMaxWatts || curUi.tppCpuMaxWatts,
+                  maxTppWatts: d.maxTppWatts || curUi.maxTppWatts
+                })
+              });
+
+              var p1 = clampNum(numOr(rawP1, modalSpec.cpuPresets[2].pl1), modalSpec.cpuMinW, modalSpec.cpuPl1MaxW);
+              var p2 = clampNum(numOr(rawP2, modalSpec.cpuPresets[2].pl2), p1, modalSpec.cpuPl2MaxW);
+              var tc = clampNum(numOr(rawTppCpu, modalSpec.cpuPresets[2].tppCpu), modalSpec.tppCpuMinW, modalSpec.tppCpuMaxW);
+              setStats(function (prev) {
+                return Object.assign({}, prev, {
+                  ui: Object.assign({}, prev.ui, {
+                    cpuVendor: d.cpuVendor || prev.ui.cpuVendor,
+                    cpuMinWatts: d.cpuMinWatts || prev.ui.cpuMinWatts,
+                    cpuMaxPl1Watts: d.cpuMaxPl1Watts || prev.ui.cpuMaxPl1Watts,
+                    cpuMaxPl2Watts: d.cpuMaxPl2Watts || prev.ui.cpuMaxPl2Watts,
+                    tppCpuMinWatts: d.tppCpuMinWatts || prev.ui.tppCpuMinWatts,
+                    tppCpuMaxWatts: d.tppCpuMaxWatts || prev.ui.tppCpuMaxWatts,
+                    maxTppWatts: d.maxTppWatts || prev.ui.maxTppWatts,
+                    amdUvOffset: clampNum(numOr(rawUv, 0), -30, 0),
+                    cpuTuningStatus: d.status || prev.ui.cpuTuningStatus
+                  })
                 });
-                setGpuModal(function (g) { return g.open ? Object.assign({}, g, { open: false }) : g; });
-                setCpuPowerModal({
-                  open: true,
-                  pl1: p1,
-                  pl2: p2,
-                  tau: clampNum(numOr(rawTau, 32), 1, 56),
-                  amdUvOffset: clampNum(numOr(rawUv, 0), -30, 0),
-                  tppAutoBalance: (rawTpp != null) ? !!rawTpp : true,
-                  tppCpu: tc
-                });
-              } else if (d.cpu && d.ui) {
-                if (typeof d.ui.isPinned === 'boolean') {
-                  setIsPinned(d.ui.isPinned);
-                }
-                setStats(function (prev) {
-                  var incomingUi = Object.assign({}, prev.ui, d.ui);
-                  var mergedRules = buildMergedRulesFromUiAndPinned(d.ui.pCoreProcesses);
-                  incomingUi.pCoreProcesses = mergedRules;
-                  var nextStats = Object.assign({}, prev, d, {
-                    cpu: Object.assign({}, prev.cpu, d.cpu),
-                    gpu: d.gpu ? Object.assign({}, prev.gpu, d.gpu) : prev.gpu,
-                    fan: d.fan ? Object.assign({}, prev.fan, d.fan) : prev.fan,
-                    battery: d.battery ? Object.assign({}, prev.battery, d.battery) : prev.battery,
-                    ui: incomingUi
-                  });
-                  var nextSpec = resolveHardwareProfile(nextStats);
-                  if (d.ui.isInitialSetupRequired && !prev.ui.isInitialSetupRequired) {
-                    openInitialSetupWithSpec(nextSpec, nextStats.ui);
-                  } else if (typeof d.ui.autoStartTaskScheduler === 'boolean') {
-                    setSetupModal(function (sm) {
-                      return sm.open ? Object.assign({}, sm, { autoStartTaskScheduler: d.ui.autoStartTaskScheduler }) : sm;
-                    });
-                  }
-                  setPriorityModal(function (pm) {
-                    if (!pm.open) return pm;
-                    var rList = Array.isArray(nextStats.ui.runningProcesses) ? nextStats.ui.runningProcesses : [];
-                    var pList = Array.isArray(nextStats.ui.pCoreProcesses) ? nextStats.ui.pCoreProcesses : [];
-                    return Object.assign({}, pm, {
-                      rows: mergePinnedModes(buildRunningProcessRows(rList, pList))
-                    });
-                  });
-                  var nextTppEnabled = (nextStats.ui.tpp250AutoBalance != null)
-                    ? !!nextStats.ui.tpp250AutoBalance
-                    : true;
-                  setCpuPowerModal(function (m) {
-                    if (m.open) return m;
-                    var np1 = clampNum(numOr(nextStats.ui.cpuPl1Watts, nextSpec.cpuPresets[2].pl1), nextSpec.cpuMinW, nextSpec.cpuPl1MaxW);
-                    var np2 = clampNum(numOr(nextStats.ui.cpuPl2Watts, nextSpec.cpuPresets[2].pl2), np1, nextSpec.cpuPl2MaxW);
-                    var ntc = clampNum(numOr(nextStats.ui.tppCpuWatts, nextSpec.cpuPresets[2].tppCpu), nextSpec.tppCpuMinW, nextSpec.tppCpuMaxW);
-                    return {
-                      open: false,
-                      pl1: np1,
-                      pl2: np2,
-                      tau: clampNum(numOr(nextStats.ui.cpuTauSeconds, m.tau), 1, 56),
-                      amdUvOffset: clampNum(numOr(nextStats.ui.amdUvOffset, m.amdUvOffset), -30, 0),
-                      tppAutoBalance: nextTppEnabled,
-                      tppCpu: ntc
-                    };
-                  });
-                  return nextStats;
-                });
+              });
+              setRefreshDropdownOpen(false);
+              setGpuModal(function (g) { return g.open ? Object.assign({}, g, { open: false }) : g; });
+              setCpuPowerModal({
+                open: true,
+                pl1: p1,
+                pl2: p2,
+                tau: clampNum(numOr(rawTau, 32), 1, 56),
+                amdUvOffset: clampNum(numOr(rawUv, 0), -30, 0),
+                tppAutoBalance: (rawTpp != null) ? !!rawTpp : true,
+                tppCpu: tc
+              });
+            } else if (d.cpu && d.ui) {
+              if (typeof d.ui.isPinned === 'boolean') {
+                setIsPinned(d.ui.isPinned);
               }
-            };
-            window.chrome.webview.addEventListener('message', handler);
-            return function () { window.chrome.webview.removeEventListener('message', handler); };
-          }
+              if (typeof d.ui.resizeUnlocked === 'boolean') {
+                resizeUnlockedRef.current = d.ui.resizeUnlocked;
+                setResizeUnlocked(d.ui.resizeUnlocked);
+              }
+              setStats(function (prev) {
+                var incomingUi = Object.assign({}, prev.ui, d.ui);
+                var mergedRules = buildMergedRulesFromUiAndPinned(d.ui.pCoreProcesses);
+                incomingUi.pCoreProcesses = mergedRules;
+                var nextStats = Object.assign({}, prev, d, {
+                  cpu: Object.assign({}, prev.cpu, d.cpu),
+                  gpu: d.gpu ? Object.assign({}, prev.gpu, d.gpu) : prev.gpu,
+                  fan: d.fan ? Object.assign({}, prev.fan, d.fan) : prev.fan,
+                  battery: d.battery ? Object.assign({}, prev.battery, d.battery) : prev.battery,
+                  ui: incomingUi
+                });
+                var nextSpec = resolveHardwareProfile(nextStats);
+                if (d.ui.isInitialSetupRequired && !prev.ui.isInitialSetupRequired) {
+                  openInitialSetupWithSpec(nextSpec, nextStats.ui);
+                } else if (typeof d.ui.autoStartTaskScheduler === 'boolean') {
+                  setSetupModal(function (sm) {
+                    return sm.open ? Object.assign({}, sm, { autoStartTaskScheduler: d.ui.autoStartTaskScheduler }) : sm;
+                  });
+                }
+                setPriorityModal(function (pm) {
+                  if (!pm.open) return pm;
+                  var rList = Array.isArray(nextStats.ui.runningProcesses) ? nextStats.ui.runningProcesses : [];
+                  var pList = Array.isArray(nextStats.ui.pCoreProcesses) ? nextStats.ui.pCoreProcesses : [];
+                  return Object.assign({}, pm, {
+                    rows: mergePinnedModes(buildRunningProcessRows(rList, pList))
+                  });
+                });
+                var nextTppEnabled = (nextStats.ui.tpp250AutoBalance != null)
+                  ? !!nextStats.ui.tpp250AutoBalance
+                  : true;
+                setCpuPowerModal(function (m) {
+                  if (m.open) return m;
+                  var np1 = clampNum(numOr(nextStats.ui.cpuPl1Watts, nextSpec.cpuPresets[2].pl1), nextSpec.cpuMinW, nextSpec.cpuPl1MaxW);
+                  var np2 = clampNum(numOr(nextStats.ui.cpuPl2Watts, nextSpec.cpuPresets[2].pl2), np1, nextSpec.cpuPl2MaxW);
+                  var ntc = clampNum(numOr(nextStats.ui.tppCpuWatts, nextSpec.cpuPresets[2].tppCpu), nextSpec.tppCpuMinW, nextSpec.tppCpuMaxW);
+                  return {
+                    open: false,
+                    pl1: np1,
+                    pl2: np2,
+                    tau: clampNum(numOr(nextStats.ui.cpuTauSeconds, m.tau), 1, 56),
+                    amdUvOffset: clampNum(numOr(nextStats.ui.amdUvOffset, m.amdUvOffset), -30, 0),
+                    tppAutoBalance: nextTppEnabled,
+                    tppCpu: ntc
+                  };
+                });
+                return nextStats;
+              });
+            }
+          };
+          window.chrome.webview.addEventListener('message', handler);
+          sendCmd('UI_READY', { scale: WINDOW_SCALE });
+          return function () { window.chrome.webview.removeEventListener('message', handler); };
         }, []);
 
         var ui = stats.ui;
@@ -1732,6 +1906,28 @@
         var clampedSetupTppCpu = clampNum(setupModal.tppCpu, spec.tppCpuMinW, spec.tppCpuMaxW);
 
         var GPU_PRESETS = [[0, '무제한'], [2500, '2500'], [2300, '2300'], [2100, '2100'], [1850, '1850'], [1550, '1550']];
+        var currentHz = Math.round(numOr(ui.refreshRate, 240));
+        var rawAvailable = Array.isArray(ui.availableRefreshRates) ? ui.availableRefreshRates : [];
+        var REFRESH_OPTIONS = rawAvailable
+          .map(function (v) { return Math.round(numOr(v, 0)); })
+          .filter(function (v) { return v > 0; });
+        if (REFRESH_OPTIONS.length === 0) {
+          REFRESH_OPTIONS = [240, 120, 100, 75, 60, 48];
+        }
+        if (currentHz > 0 && REFRESH_OPTIONS.indexOf(currentHz) < 0) {
+          REFRESH_OPTIONS = REFRESH_OPTIONS.concat([currentHz]);
+        }
+        REFRESH_OPTIONS = Array.from(new Set(REFRESH_OPTIONS)).sort(function (a, b) { return b - a; });
+
+        function selectRefreshRate(hz) {
+          setRefreshDropdownOpen(false);
+          setStats(function (prev) {
+            return Object.assign({}, prev, {
+              ui: Object.assign({}, prev.ui, { refreshRate: hz })
+            });
+          });
+          sendCmd('SET_REFRESH_RATE', { refreshRate: hz, hz: hz });
+        }
 
         var gpuCardHighlight = ui.powerProfile === 'performance' ? !!stats.gpu.active : false;
         var gpuInactive = !stats.gpu.active ? true : !ui.isGpuEnabled;
@@ -1770,6 +1966,13 @@
 
         var pCoreList = Array.isArray(ui.pCoreProcesses) ? ui.pCoreProcesses : [];
 
+        var headerDivider = function (key) {
+          return e('span', {
+            key: key,
+            className: 'w-[1px] h-3 mx-0.5 shrink-0 ' + (isDark ? 'bg-[#2a2f42]' : 'bg-[#dce2ee]')
+          });
+        };
+
         function applyProcessMode(procName, nextMode) {
           var norm = normalizeProcName(procName);
           if (!norm) return;
@@ -1801,9 +2004,9 @@
           });
 
           if (validMode === 'all') {
-            sendCmd('REMOVE_PCORE_PROCESS', { processName: norm });
+            sendCmd('REMOVE_PCORE_PROCESS', { processName: norm, name: norm, mode: 'all' });
           } else {
-            sendCmd('SET_PROCESS_AFFINITY', { processName: norm, mode: validMode });
+            sendCmd('SET_PROCESS_AFFINITY', { processName: norm, name: norm, mode: validMode });
           }
         }
 
@@ -1851,7 +2054,7 @@
               window.dispatchEvent(new CustomEvent('omen-close-popovers'));
             }
           },
-          className: 'w-full flex flex-col px-3 py-2 gap-1.5 relative overflow-hidden select-none drag-region'
+          className: 'w-full h-full min-w-0 min-h-0 flex-1 box-border flex flex-col px-3 py-2 gap-1.5 relative overflow-hidden select-none drag-region ' + (resizeUnlocked ? 'resize-active-frame' : '')
         }, [
           !isDark ? e('div', { key: 'ba', className: 'blob-a absolute top-[-20%] left-[-10%] w-[60%] h-[60%] rounded-full filter blur-[80px] pointer-events-none bg-sky-200/35' }) : null,
           !isDark ? e('div', { key: 'bb', className: 'blob-b absolute bottom-[-20%] right-[-10%] w-[70%] h-[70%] rounded-full filter blur-[95px] pointer-events-none bg-violet-200/35' }) : null,
@@ -1891,6 +2094,53 @@
                 e('span', { key: 'tx' }, 'CORE')
               ]),
               e('button', {
+                key: 'hud', type: 'button',
+                onClick: function () { sendCmd('TOGGLE_HUD'); },
+                title: '게임 오버레이 HUD (Alt+X)',
+                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center ' +
+                  (ui.gameHudActive ? 'is-active' : '')
+              }, e(IconMonitor, { className: 'w-3 h-3' })),
+              e('button', {
+                key: 'media', type: 'button',
+                onClick: function () { sendCmd('TOGGLE_MEDIA_HUD'); },
+                title: '뮤직 / 영상 컨트롤 (Alt+V)',
+                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center ' +
+                  (ui.mediaHudActive ? 'is-active' : '')
+              }, e(IconMusic, { className: 'w-3 h-3' })),
+
+              headerDivider('div-1'),
+
+              e('button', {
+                key: 'th', type: 'button',
+                onClick: function () { setIsDark(function (prev) { return !prev; }); },
+                title: isDark ? '라이트 테마로 전환' : '무광 다크 테마로 전환',
+                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center'
+              }, isDark ? e(IconSun, { className: 'w-3 h-3 text-amber-300' }) : e(IconMoon, { className: 'w-3 h-3 text-indigo-600' })),
+              e('button', {
+                key: 'free-resize', type: 'button',
+                onClick: toggleResizeLock,
+                title: resizeUnlocked
+                  ? '크기 조절 활성 (굵은 점선 테두리 · 마우스로 창 크기 조절 가능 · 클릭하여 잠금)'
+                  : '크기 조절 (클릭하여 창 모서리/테두리 크기 조절 활성)',
+                className: 'no-drag top-icon-btn relative w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center ' +
+                  (resizeUnlocked ? 'is-active' : '')
+              }, [
+                e(IconFreeResize, { key: 'ic', className: 'w-3 h-3' }),
+                resizeUnlocked ? e('span', {
+                  key: 'badge',
+                  className: 'absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400'
+                }) : null
+              ]),
+
+              headerDivider('div-2'),
+
+              e('button', {
+                key: 'setup', type: 'button',
+                onClick: function () { openInitialSetupWithSpec(spec, ui); },
+                title: '하드웨어 정보 · 초기 전력 프리셋 설정',
+                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center'
+              }, e(IconSetup, { className: 'w-3 h-3' })),
+              e('button', {
                 key: 'upd', type: 'button',
                 onClick: function () { requestUpdateCheck(true); },
                 title: updateModal.hasUpdate ? ('새 버전 업데이트 가능 (' + updateModal.latestVersion + ')') : '업데이트 확인',
@@ -1904,12 +2154,6 @@
                 }) : null
               ]),
               e('button', {
-                key: 'setup', type: 'button',
-                onClick: function () { openInitialSetupWithSpec(spec, ui); },
-                title: '하드웨어 정보 · 초기 전력 프리셋 설정',
-                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center'
-              }, e(IconSetup, { className: 'w-3 h-3' })),
-              e('button', {
                 key: 'help', type: 'button',
                 onClick: function () {
                   setInfoModal(function (m) {
@@ -1920,6 +2164,9 @@
                 className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center ' +
                   (infoModal.open ? 'is-active' : '')
               }, e(IconHelp, { className: 'w-3 h-3' })),
+
+              headerDivider('div-3'),
+
               e('button', {
                 key: 'pin', type: 'button',
                 onClick: togglePin,
@@ -1929,24 +2176,6 @@
                     ? (isDark ? 'bg-[#2a2542] border-[#7867ad] text-violet-200 opacity-100' : 'bg-violet-100 border-violet-400 text-violet-800 opacity-100')
                     : '')
               }, e(IconPushPin, { className: 'w-3 h-3' })),
-              e('button', {
-                key: 'th', type: 'button',
-                onClick: function () { setIsDark(function (prev) { return !prev; }); },
-                title: isDark ? '라이트 테마로 전환' : '무광 다크 테마로 전환',
-                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center'
-              }, isDark ? e(IconSun, { className: 'w-3 h-3 text-amber-300' }) : e(IconMoon, { className: 'w-3 h-3 text-indigo-600' })),
-              e('button', {
-                key: 'hud', type: 'button',
-                onClick: function () { sendCmd('TOGGLE_HUD'); },
-                title: '게임 오버레이 HUD',
-                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center'
-              }, e(IconMonitor, { className: 'w-3 h-3' })),
-              e('button', {
-                key: 'media', type: 'button',
-                onClick: function () { sendCmd('TOGGLE_MEDIA_HUD'); },
-                title: '뮤직 / 영상 컨트롤',
-                className: 'no-drag top-icon-btn w-[22px] h-[22px] rounded-full border cursor-pointer flex items-center justify-center'
-              }, e(IconMusic, { className: 'w-3 h-3' })),
               e('button', {
                 key: 'cls', type: 'button',
                 onClick: function () { sendCmd('CLOSE_WINDOW'); },
@@ -1959,9 +2188,13 @@
           e('div', { key: 'bar1', className: 'h-[1.5px] w-full rounded-full shrink-0 rgb-bar relative z-10' }),
 
           /* 메인 카드 영역 */
-          e('div', { key: 'main', className: 'flex flex-col gap-1.5 min-h-0 relative z-10' }, [
-            e('div', { key: 'r1', className: 'flex gap-2 flex-none' }, [
-              e(GlassCard, { key: 'cpu', isDark: isDark, tone: cpuTone, className: 'px-3 py-2 flex flex-col justify-between gap-1.5 min-w-0 ' + (gpuMissing ? 'flex-[2]' : 'flex-1'), delay: 60 }, [
+          e('div', {
+            key: 'main',
+            className: 'w-full min-w-0 flex-1 flex flex-col min-h-0 relative z-10',
+            style: { gap: 'clamp(6px, 1.4vh, 18px)' }
+          }, [
+            e('div', { key: 'r1', className: 'flex gap-2 flex-1 min-h-[108px] w-full min-w-0' }, [
+              e(GlassCard, { key: 'cpu', isDark: isDark, tone: cpuTone, className: 'h-full px-3 py-2 flex flex-col justify-between gap-1.5 min-w-0 ' + (gpuMissing ? 'flex-[2]' : 'flex-1'), delay: 60 }, [
                 e('div', { key: 'top', className: 'flex items-start justify-between w-full gap-1.5 min-w-0' }, [
                   e('div', { key: 'l', className: 'flex items-center gap-1.5 min-w-0 flex-1 pr-0.5 ' + (isDark ? 'text-sky-300' : 'text-sky-600') }, [
                     e(IconCpu, { key: 'ic', className: 'w-4 h-4 flex-shrink-0 transition-transform duration-300 group-hover:scale-110' }),
@@ -1999,7 +2232,7 @@
 
               !gpuMissing ? e(GlassCard, {
                 key: 'gpu', isDark: isDark, tone: gpuTone,
-                className: 'flex-1 px-3 py-2 flex flex-col justify-between gap-1.5 min-w-0 ' + (gpuInactive ? 'opacity-85' : ''),
+                className: 'flex-1 h-full px-3 py-2 flex flex-col justify-between gap-1.5 min-w-0 ' + (gpuInactive ? 'opacity-85' : ''),
                 highlight: gpuCardHighlight, delay: 120
               }, [
                 e('div', { key: 'top', className: 'flex items-start justify-between gap-1.5 min-w-0' }, [
@@ -2035,26 +2268,31 @@
             ]),
 
             /* 팬 영역 */
-            e('div', { key: 'r2', className: 'flex flex-col gap-1.5 flex-none' }, [
-              e('div', { key: 'cards', className: 'flex gap-2' }, [
+            e('div', { key: 'r2', className: 'flex flex-col gap-1.5 flex-[0.85] min-h-[82px] min-h-0 w-full min-w-0' }, [
+              e('div', { key: 'cards', className: 'flex gap-2 flex-1 min-h-0 w-full min-w-0' }, [
                 e(FanHalfCard, { key: 'cf', label: 'CPU FAN', colorClass: isDark ? 'text-sky-300' : 'text-sky-600', rpm: stats.fan.cpuRpm, percent: stats.fan.cpuPercent, estimated: !!stats.fan.cpuEstimated, spinning: cpuSpin, synced: fanSynced, delay: 180, isDark: isDark }),
                 e(FanHalfCard, { key: 'gf', label: 'GPU FAN', colorClass: isDark ? 'text-violet-300' : 'text-violet-600', rpm: stats.fan.gpuRpm, percent: stats.fan.gpuPercent, estimated: !!stats.fan.gpuEstimated, spinning: gpuSpin, synced: fanSynced, delay: 240, isDark: isDark })
               ]),
-              stats.fan.error ? e('div', { key: 'err', className: 'px-1.5' },
+              stats.fan.error ? e('div', { key: 'err', className: 'px-1.5 shrink-0' },
                 e('span', { className: 'text-[7.5px] truncate block max-w-full cursor-help ' + (isDark ? 'text-rose-300' : 'text-rose-600'), title: stats.fan.error }, stats.fan.error)
               ) : null,
-              e(GlassCard, { key: 'sw', isDark: isDark, className: 'p-1', delay: 300 },
+              e(GlassCard, { key: 'sw', isDark: isDark, className: 'p-1 w-full min-w-0 shrink-0', delay: 300 },
                 e('div', { className: 'grid gap-2 w-full items-stretch', style: { gridTemplateColumns: '1.5fr 1fr', height: 32 } }, [
-                  e(FanModeSwitch, { key: 'fm', mode: ui.fanMode, onSelect: function (k) { if (k !== ui.fanMode) sendCmd('SET_FAN_MODE', k); }, isDark: isDark }),
-                  e(CurveButtons, { key: 'cb', onQuiet: function () { sendCmd('OPEN_QUIET_CURVE'); }, onCool: function () { sendCmd('OPEN_CUSTOM_CURVE'); }, isDark: isDark })
+                  e(FanModeSwitch, { key: 'fm', mode: ui.fanMode, onSelect: function (k) { if (k !== ui.fanMode) sendCmd('SET_FAN_MODE', { mode: k, fanMode: k }); }, isDark: isDark }),
+                  e(CurveButtons, {
+                    key: 'cb',
+                    onQuiet: function () { triggerCurveEditor('quiet'); },
+                    onCool: function () { triggerCurveEditor('cool'); },
+                    isDark: isDark
+                  })
                 ])
               )
             ]),
 
             /* 배터리, 프로필, 하단 제어 버튼 */
-            e('div', { key: 'r3', className: 'flex flex-col gap-1.5 flex-none min-h-0' }, [
-              e('div', { key: 'top', className: 'flex gap-2 h-[42px] flex-none' }, [
-                e(GlassCard, { key: 'bat', isDark: isDark, className: 'w-[43%] h-full px-2.5 py-1 flex items-center', delay: 360 },
+            e('div', { key: 'r3', className: 'flex flex-col gap-1.5 flex-[0.75] min-h-[82px] min-h-0 w-full min-w-0' }, [
+              e('div', { key: 'top', className: 'flex gap-2 flex-1 min-h-[42px] min-h-0 w-full min-w-0' }, [
+                e(GlassCard, { key: 'bat', isDark: isDark, className: 'w-[43%] h-full px-2.5 py-1 flex items-center min-w-0', delay: 360 },
                   e('div', { className: 'flex items-center justify-between w-full gap-1.5 my-auto' }, [
                     e('div', { key: 'l', className: 'flex items-center gap-1.5 min-w-0' }, [
                       e('div', {
@@ -2083,15 +2321,15 @@
                     title: 'Windows 전원 설정은 변경하지 않고 각 프리셋에 저장된 CPU / GPU 설정만 적용합니다.',
                     className: 'flex gap-1 w-full h-full min-w-0'
                   }, [
-                    e(GlassButton, { key: 'eco', compact: true, active: ui.powerProfile === 'efficient', onClick: function () { sendCmd('SET_POWER', 'efficient'); }, className: 'flex-1 min-w-0 h-full !py-0.5' }, [
+                    e(GlassButton, { key: 'eco', compact: true, active: ui.powerProfile === 'efficient', onClick: function () { sendCmd('SET_POWER', { profile: 'efficient', powerProfile: 'efficient' }); }, className: 'flex-1 min-w-0 h-full !py-0.5' }, [
                       e('span', { key: 't', className: 'text-[9px] leading-none whitespace-nowrap', title: (ui.presetSummaries && ui.presetSummaries.efficient) || 'ECO 프리셋' }, 'ECO'),
                       e('span', { key: 's', className: 'text-[6.5px] ' + mutedText + ' leading-none tracking-tight whitespace-nowrap' }, '프리셋 1')
                     ]),
-                    e(GlassButton, { key: 'bal', compact: true, active: ui.powerProfile === 'balanced', onClick: function () { sendCmd('SET_POWER', 'balanced'); }, className: 'flex-1 min-w-0 h-full !py-0.5' }, [
+                    e(GlassButton, { key: 'bal', compact: true, active: ui.powerProfile === 'balanced', onClick: function () { sendCmd('SET_POWER', { profile: 'balanced', powerProfile: 'balanced' }); }, className: 'flex-1 min-w-0 h-full !py-0.5' }, [
                       e('span', { key: 't', className: 'text-[9px] leading-none whitespace-nowrap', title: (ui.presetSummaries && ui.presetSummaries.balanced) || 'BALANCED 프리셋' }, 'BALANCED'),
                       e('span', { key: 's', className: 'text-[6.5px] ' + mutedText + ' leading-none tracking-tight whitespace-nowrap' }, '프리셋 2')
                     ]),
-                    e(GlassButton, { key: 'max', compact: true, active: ui.powerProfile === 'performance', onClick: function () { sendCmd('SET_POWER', 'performance'); }, className: 'flex-1 min-w-0 h-full !py-0.5 ' + (isDark ? 'text-amber-300' : 'text-amber-700') }, [
+                    e(GlassButton, { key: 'max', compact: true, active: ui.powerProfile === 'performance', onClick: function () { sendCmd('SET_POWER', { profile: 'performance', powerProfile: 'performance' }); }, className: 'flex-1 min-w-0 h-full !py-0.5 ' + (isDark ? 'text-amber-300' : 'text-amber-700') }, [
                       e('span', { key: 't', className: 'text-[9px] leading-none whitespace-nowrap', title: (ui.presetSummaries && ui.presetSummaries.performance) || 'MAX 프리셋' }, 'MAX'),
                       e('span', { key: 's', className: 'text-[6.5px] ' + mutedText + ' leading-none tracking-tight whitespace-nowrap' }, '프리셋 3')
                     ])
@@ -2099,15 +2337,53 @@
                 )
               ]),
 
-              e('div', { key: 'bot', className: 'grid grid-cols-3 gap-2 h-[36px] flex-none' }, [
-                e('div', { key: 'disp', className: 'relative min-w-0 h-full' },
-                  e(GlassCard, { isDark: isDark, className: 'p-1 flex items-center h-full', delay: 480 },
-                    e(GlassButton, { active: numOr(ui.refreshRate, 240) === 240, onClick: function () { sendCmd('TOGGLE_REFRESH_RATE'); }, isRow: true, className: 'flex-1 h-full !py-0.5' }, [
+              e('div', { key: 'bot', className: 'grid grid-cols-3 gap-2 flex-1 min-h-[36px] min-h-0 w-full min-w-0' }, [
+                /* 주사율 위쪽 드롭다운 */
+                e('div', { key: 'disp', className: 'relative min-w-0 h-full' }, [
+                  e(GlassCard, { key: 'c', isDark: isDark, className: 'p-1 flex items-center h-full', delay: 480 },
+                    e(GlassButton, {
+                      active: refreshDropdownOpen,
+                      onClick: function () {
+                        var nextOpen = !refreshDropdownOpen;
+                        if (nextOpen) {
+                          setCpuPowerModal(function (m) { return m.open ? Object.assign({}, m, { open: false }) : m; });
+                          setGpuModal(function (g) { return g.open ? Object.assign({}, g, { open: false }) : g; });
+                        }
+                        setRefreshDropdownOpen(nextOpen);
+                      },
+                      isRow: true,
+                      className: 'flex-1 h-full !py-0.5'
+                    }, [
                       e('span', { key: 'l', className: 'text-[8.5px] ' + subText + ' whitespace-nowrap' }, 'DISPLAY'),
-                      e('span', { key: 'v', className: 'text-[10.5px] font-bold whitespace-nowrap' }, numOr(ui.refreshRate, 240) + 'Hz')
+                      e('span', { key: 'v', className: 'text-[10.5px] font-bold font-mono whitespace-nowrap flex items-center gap-0.5' }, [
+                        e('span', { key: 'hz' }, currentHz + 'Hz'),
+                        e('span', { key: 'arw', className: 'text-[7px] opacity-75' }, refreshDropdownOpen ? '▾' : '▴')
+                      ])
                     ])
-                  )
-                ),
+                  ),
+                  refreshDropdownOpen ? e(Popover, { key: 'disp-pop', align: 'left', width: 132, isDark: isDark }, [
+                    e('div', { key: 'hd', className: 'flex items-center justify-between px-0.5' }, [
+                      e('span', { key: 't', className: 'text-[9px] font-bold ' + strongText }, '주사율 선택'),
+                      e('button', {
+                        key: 'x', type: 'button',
+                        onClick: function () { setRefreshDropdownOpen(false); },
+                        className: 'no-drag px-1 rounded text-[9.5px] ' + subText + ' hover:opacity-80 cursor-pointer'
+                      }, '✕')
+                    ]),
+                    e('div', { key: 'list', className: 'flex flex-col gap-1' }, REFRESH_OPTIONS.map(function (hz) {
+                      var selected = (hz === currentHz);
+                      return e('button', {
+                        key: hz,
+                        type: 'button',
+                        onClick: function () { selectRefreshRate(hz); },
+                        className: 'no-drag interactive-btn ' + (selected ? 'is-active' : '') + ' w-full px-2 py-1 rounded-lg border text-[9.5px] font-mono font-bold flex items-center justify-between cursor-pointer'
+                      }, [
+                        e('span', { key: 'val' }, hz + ' Hz'),
+                        selected ? e('span', { key: 'chk', className: 'text-[8px]' }, '●') : null
+                      ]);
+                    }))
+                  ]) : null
+                ]),
 
                 /* 심플 CPU 전력 팝업 */
                 e('div', { key: 'cpup', className: 'relative min-w-0 h-full' }, [
@@ -2118,6 +2394,7 @@
                         var nextOpen = !cpuPowerModal.open;
                         if (nextOpen) {
                           sendCmd('OPEN_CPU_POWER');
+                          setRefreshDropdownOpen(false);
                           setGpuModal(function (g) { return g.open ? Object.assign({}, g, { open: false }) : g; });
                         }
                         var initP1 = clampNum(numOr(ui.cpuPl1Watts, spec.cpuPresets[2].pl1), spec.cpuMinW, spec.cpuPl1MaxW);
@@ -2141,7 +2418,7 @@
                     ])
                   ),
                   cpuPowerModal.open ? e(Popover, { key: 'cpup-pop', align: 'center', width: 316, isDark: isDark }, [
-                   e('div', { key: 'h', className: 'flex items-center justify-between' }, [
+                    e('div', { key: 'h', className: 'flex items-center justify-between' }, [
                       e('div', { key: 'hl', className: 'flex items-center gap-1.5' }, [
                         e('h2', { key: 't', className: 'text-[11px] font-bold ' + strongText }, 'CPU 전력'),
                         e('span', { key: 'pr-tag', className: 'text-[8px] font-mono font-bold px-1.5 py-0.5 rounded-md ' + (isDark ? 'bg-[#1c2c3d] text-sky-300' : 'bg-sky-100 text-sky-700') }, (ui.activePresetLabel || 'BALANCED') + ' 저장')
@@ -2287,7 +2564,9 @@
                             tau: cpuPowerModal.tau,
                             amdUvOffset: clampedModalAmdUv,
                             tpp250AutoBalance: !!cpuPowerModal.tppAutoBalance,
-                            tppCpuWatts: clampedModalTppCpu
+                            tppAutoBalance: !!cpuPowerModal.tppAutoBalance,
+                            tppCpuWatts: clampedModalTppCpu,
+                            tppCpu: clampedModalTppCpu
                           };
                           sendCmd('SAVE_CPU_POWER', payload);
                           setStats(function (prev) {
@@ -2318,6 +2597,7 @@
                       onClick: function () {
                         var nextOpen = !gpuModal.open;
                         if (nextOpen) {
+                          setRefreshDropdownOpen(false);
                           setCpuPowerModal(function (m) { return m.open ? Object.assign({}, m, { open: false }) : m; });
                         }
                         setGpuModal({ open: nextOpen, cap: gpuClockCap });
@@ -2349,11 +2629,11 @@
                     e('div', { key: 'sw', className: 'flex flex-col gap-1.5 rounded-xl px-2.5 py-2 border ' + (isDark ? 'bg-[#141721] border-[#292e42]' : 'bg-[#f6f7fb] border-[#e4e8f1]') }, [
                       e('div', { key: 'ct', className: 'flex items-center justify-between' }, [
                         e('span', { key: '1', className: 'text-[9px] font-semibold ' + strongText }, 'cTGP 확장 (' + baseGpuNoDb + 'W)'),
-                        e(ToggleSwitch, { key: 'tg', checked: !!ui.gpuCtgp, onChange: function (v) { sendCmd('SET_GPU_POWER', { ctgp: v, ppab: !!ui.gpuDynamicBoost, dstate: 1 }); }, isDark: isDark })
+                        e(ToggleSwitch, { key: 'tg', checked: !!ui.gpuCtgp, onChange: function (v) { sendCmd('SET_GPU_POWER', { ctgp: v, ppab: !!ui.gpuDynamicBoost, dstate: numOr(ui.gpuDState, 1) }); }, isDark: isDark })
                       ]),
                       e('div', { key: 'db', className: 'flex items-center justify-between pt-1.5 border-t ' + (isDark ? 'border-[#292e42]' : 'border-[#e4e8f1]') }, [
                         e('span', { key: '1', className: 'text-[9px] font-semibold ' + strongText }, 'Dynamic Boost (+' + dbBonus + 'W)'),
-                        e(ToggleSwitch, { key: 'tg', checked: !!ui.gpuDynamicBoost, onChange: function (v) { sendCmd('SET_GPU_POWER', { ctgp: !!ui.gpuCtgp, ppab: v, dstate: 1 }); }, isDark: isDark })
+                        e(ToggleSwitch, { key: 'tg', checked: !!ui.gpuDynamicBoost, onChange: function (v) { sendCmd('SET_GPU_POWER', { ctgp: !!ui.gpuCtgp, ppab: v, dstate: numOr(ui.gpuDState, 1) }); }, isDark: isDark })
                       ])
                     ]),
 
@@ -2390,12 +2670,12 @@
                       gpuDisabled
                         ? e('button', {
                             key: 'on', type: 'button',
-                            onClick: function () { sendCmd('SET_GPU_MODE', fullGpuMaxW); setGpuModal(Object.assign({}, gpuModal, { open: false })); },
+                            onClick: function () { sendCmd('SET_GPU_MODE', { watts: fullGpuMaxW, enabled: true }); setGpuModal(Object.assign({}, gpuModal, { open: false })); },
                             className: 'no-drag px-2.5 py-1 rounded-lg text-[9px] leading-none font-semibold transition-all duration-150 hover:-translate-y-0.5 active:scale-95 border cursor-pointer ' + (isDark ? 'bg-[#1c2e29] text-emerald-200 border-[#3d6b5d] hover:bg-[#233a34]' : 'bg-emerald-100/90 text-emerald-700 border-emerald-300 hover:bg-emerald-200/80')
                           }, 'GPU 켜기')
                         : e('button', {
                             key: 'off', type: 'button',
-                            onClick: function () { sendCmd('SET_GPU_MODE', -1); setGpuModal(Object.assign({}, gpuModal, { open: false })); },
+                            onClick: function () { sendCmd('SET_GPU_MODE', { watts: -1, enabled: false }); setGpuModal(Object.assign({}, gpuModal, { open: false })); },
                             className: 'no-drag px-2.5 py-1 rounded-lg text-[9px] leading-none font-semibold transition-all duration-150 hover:-translate-y-0.5 active:scale-95 border cursor-pointer ' + (isDark ? 'bg-[#2b1b22] text-rose-200 border-[#4d2c3a] hover:bg-[#36222b]' : 'bg-rose-100/90 text-rose-700 border-rose-300 hover:bg-rose-200/80')
                           }, 'GPU 끄기'),
                       e('div', { key: 'rb', className: 'flex gap-1.5' }, [
@@ -2406,7 +2686,7 @@
                         }, '취소'),
                         e('button', {
                           key: 's', type: 'button',
-                          onClick: function () { sendCmd('SET_GPU_CLOCK_CAP', gpuModal.cap); setGpuModal(Object.assign({}, gpuModal, { open: false })); },
+                          onClick: function () { sendCmd('SET_GPU_CLOCK_CAP', { cap: gpuModal.cap, clockCap: gpuModal.cap }); setGpuModal(Object.assign({}, gpuModal, { open: false })); },
                           className: 'no-drag px-3 py-1 rounded-lg text-[9px] leading-none font-bold transition-all duration-150 hover:-translate-y-0.5 active:scale-95 border cursor-pointer ' + (isDark ? 'bg-[#282340] text-violet-200 border-[#584987] hover:bg-[#312b4f]' : 'bg-violet-100 text-violet-800 border-violet-300 hover:bg-violet-200/80')
                         }, '적용')
                       ])
@@ -2432,7 +2712,7 @@
             className: 'no-drag fixed inset-0 z-50 flex items-center justify-center p-2.5 ' + (isDark ? 'bg-black/55' : 'bg-slate-900/35 backdrop-blur-xs')
           }, e('div', {
             style: { backgroundColor: 'var(--popover-bg)', borderColor: 'var(--popover-border)', color: 'var(--text-main)' },
-            className: 'pop-in w-full max-w-[440px] max-h-[88vh] border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
+            className: 'pop-in w-full max-w-[92vw] max-h-[88vh] border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
           }, [
             e('div', { key: 'hd', className: 'flex items-center justify-between gap-2 shrink-0' }, [
               e('div', { key: 'l', className: 'flex flex-col min-w-0' }, [
@@ -2466,7 +2746,7 @@
                   value: priorityModal.customName,
                   onChange: function (ev) { var v = ev.target.value; setPriorityModal(function (m) { return Object.assign({}, m, { customName: v }); }); },
                   onKeyDown: function (ev) { if (ev.key === 'Enter') addCustomProcessWithMode('p'); },
-                  className: 'no-drag flex-1 px-2 py-1 rounded-lg border text-[9.5px] outline-none ' +
+                  className: 'no-drag flex-1 min-w-0 px-2 py-1 rounded-lg border text-[9.5px] outline-none ' +
                     (isDark ? 'bg-[#12141d] border-[#2c3145] text-slate-100 placeholder-slate-500' : 'bg-white border-[#dce2ee] text-[#1e2433] placeholder-slate-400')
                 }),
                 e('button', {
@@ -2484,7 +2764,7 @@
 
             e('div', {
               key: 'proc-list',
-              className: 'flex-1 min-h-[140px] max-h-[240px] overflow-y-auto rounded-lg border p-1 flex flex-col gap-1 ' +
+              className: 'flex-1 min-h-[140px] max-h-[55vh] overflow-y-auto rounded-lg border p-1 flex flex-col gap-1 ' +
                 (isDark ? 'bg-[#131620] border-[#282d3f]' : 'bg-[#f6f7fb] border-[#e4e8f1]')
             }, filteredRows.length === 0
               ? e('p', { className: 'text-[9.5px] text-center py-6 ' + mutedText }, '표시할 프로세스가 없습니다.')
@@ -2537,13 +2817,13 @@
             )
           ])) : null,
 
-          /* 2) 설정 미존재 시 자동 진입하는 초기 설정 모달 */
+          /* 2) 초기 설정 모달 */
           setupModal.open ? e('div', {
             key: 'setup-overlay',
             className: 'no-drag fixed inset-0 z-50 flex items-center justify-center p-2.5 ' + (isDark ? 'bg-black/65' : 'bg-slate-900/40 backdrop-blur-xs')
           }, e('div', {
             style: { backgroundColor: 'var(--popover-bg)', borderColor: 'var(--popover-border)', color: 'var(--text-main)' },
-            className: 'pop-in w-full max-w-[436px] border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
+            className: 'pop-in w-full max-w-[92vw] max-h-[90vh] overflow-y-auto border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
           }, [
             e('div', { key: 'hd', className: 'flex items-center justify-between gap-2' }, [
               e('div', { key: 'l', className: 'flex flex-col' }, [
@@ -2654,25 +2934,7 @@
                   onChange: function (v) { setSetupModal(function (s) { return Object.assign({}, s, { gpuCtgp: v, gpuDynamicBoost: v }); }); },
                   isDark: isDark
                 })
-              ]) : null,
-              e('div', { key: 'sched-row', className: 'flex items-center justify-between pt-1 border-t ' + (isDark ? 'border-[#282d3f]' : 'border-[#e4e8f1]') }, [
-                e('div', { key: 'l-wrap', className: 'flex flex-col min-w-0 pr-2' }, [
-                  e('span', { key: 'l', className: 'text-[8.5px] font-semibold ' + strongText }, '로그온 시 작업 스케줄러 자동 실행'),
-                  ui.taskSchedulerStatus ? e('span', { key: 'st', className: 'text-[7px] truncate ' + mutedText, title: ui.taskSchedulerStatus }, ui.taskSchedulerStatus) : null
-                ]),
-                e(ToggleSwitch, {
-                  key: 'tg',
-                  checked: !!setupModal.autoStartTaskScheduler,
-                  onChange: function (v) {
-                    setSetupModal(function (s) { return Object.assign({}, s, { autoStartTaskScheduler: v }); });
-                    setStats(function (prev) {
-                      return Object.assign({}, prev, { ui: Object.assign({}, prev.ui, { autoStartTaskScheduler: v }) });
-                    });
-                    sendCmd('SET_TASK_SCHEDULER_AUTO_START', { enabled: v });
-                  },
-                  isDark: isDark
-                })
-              ])
+              ]) : null
             ]),
 
             e('div', { key: 'ft', className: 'flex items-center justify-between gap-1.5 pt-0.5' }, [
@@ -2699,11 +2961,11 @@
                       pl2: clampedSetupPl2,
                       tau: setupModal.tau,
                       tppAutoBalance: !!setupModal.tppAutoBalance,
+                      tpp250AutoBalance: !!setupModal.tppAutoBalance,
                       tppCpuWatts: clampedSetupTppCpu,
+                      tppCpu: clampedSetupTppCpu,
                       gpuCtgp: !!setupModal.gpuCtgp,
-                      gpuDynamicBoost: !!setupModal.gpuDynamicBoost,
-                      gpuClockCap: setupModal.gpuClockCap,
-                      autoStartTaskScheduler: !!setupModal.autoStartTaskScheduler
+                      gpuDynamicBoost: !!setupModal.gpuDynamicBoost
                     };
                     sendCmd('SAVE_INITIAL_SETUP', payload);
                     setStats(function (prev) {
@@ -2713,11 +2975,10 @@
                           cpuPl1Watts: payload.pl1,
                           cpuPl2Watts: payload.pl2,
                           cpuTauSeconds: payload.tau,
-                          tpp250AutoBalance: payload.tppAutoBalance,
+                          tpp250AutoBalance: payload.tpp250AutoBalance,
                           tppCpuWatts: payload.tppCpuWatts,
                           gpuCtgp: payload.gpuCtgp,
-                          gpuDynamicBoost: payload.gpuDynamicBoost,
-                          autoStartTaskScheduler: payload.autoStartTaskScheduler
+                          gpuDynamicBoost: payload.gpuDynamicBoost
                         })
                       });
                     });
@@ -2741,7 +3002,7 @@
             className: 'no-drag fixed inset-0 z-50 flex items-center justify-center p-2.5 ' + (isDark ? 'bg-black/60' : 'bg-slate-900/35 backdrop-blur-xs')
           }, e('div', {
             style: { backgroundColor: 'var(--popover-bg)', borderColor: 'var(--popover-border)', color: 'var(--text-main)' },
-            className: 'pop-in w-full max-w-[410px] border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
+            className: 'pop-in w-full max-w-[92vw] max-h-[88vh] overflow-y-auto border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
           }, [
             e('div', { key: 'hd', className: 'flex items-center justify-between gap-2' }, [
               e('div', { key: 'l', className: 'flex flex-col' }, [
@@ -2767,7 +3028,7 @@
                   ]
                 : [
                     e('div', { key: 'ver', className: 'flex items-center justify-between text-[9px] font-mono' }, [
-                      e('span', { key: 'c', className: subText }, '현재 버전: ' + (updateModal.currentVersion || '-')),
+                      e('span', { key: 'c', className: 'subText' }, '현재 버전: ' + (updateModal.currentVersion || '-')),
                       e('span', { key: 'l', className: 'font-bold ' + (updateModal.hasUpdate ? (isDark ? 'text-emerald-300' : 'text-emerald-700') : strongText) }, '최신 버전: ' + (updateModal.latestVersion || '-'))
                     ]),
                     e('p', {
@@ -2801,7 +3062,7 @@
                 e('button', {
                   key: 'open-url', type: 'button',
                   onClick: function () {
-                    sendCmd('OPEN_UPDATE_URL', updateModal.releasePageUrl);
+                    sendCmd('OPEN_UPDATE_URL', { url: updateModal.releasePageUrl });
                     setUpdateModal(function (u) { return Object.assign({}, u, { open: false }); });
                   },
                   className: 'no-drag px-2.5 py-0.5 rounded-md text-[9px] font-bold border cursor-pointer ' +
@@ -2822,7 +3083,7 @@
             className: 'no-drag fixed inset-0 z-50 flex items-center justify-center p-2.5 ' + (isDark ? 'bg-black/60' : 'bg-slate-900/35 backdrop-blur-xs')
           }, e('div', {
             style: { backgroundColor: 'var(--popover-bg)', borderColor: 'var(--popover-border)', color: 'var(--text-main)' },
-            className: 'pop-in w-full max-w-[420px] max-h-[88vh] border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
+            className: 'pop-in w-full max-w-[92vw] max-h-[88vh] border rounded-xl p-3 flex flex-col gap-2 shadow-2xl'
           }, [
             e('div', { key: 'hd', className: 'flex items-center justify-between gap-2 shrink-0' }, [
               e('div', { key: 'l', className: 'flex flex-col min-w-0' }, [
@@ -2896,9 +3157,7 @@
         if (ev.button !== 0) return;
         if (ev.target.closest('.no-drag, input, button, #curve-modal')) return;
         if (ev.target.closest('.drag-region')) {
-          if (window.chrome && window.chrome.webview) {
-            window.chrome.webview.postMessage({ cmd: 'DRAG_WINDOW' });
-          }
+          sendCmd('DRAG_WINDOW');
         }
       });
     })();
@@ -2911,7 +3170,7 @@
       #curve-modal.open{display:flex;animation:modalFade .2s ease both}
       #curve-modal.open #curve-dialog{animation:popIn .25s cubic-bezier(.2,.9,.3,1.15) both}
       #curve-modal *{box-sizing:border-box}
-      #curve-dialog{display:flex;flex-direction:column;width:min(440px,100%);height:min(380px,100%);min-height:0;padding:13px;background:var(--popover-bg);border:1px solid var(--popover-border);border-radius:14px;box-shadow:0 18px 48px rgba(15,23,42,.22);transition:border-color .25s,background-color .25s}
+      #curve-dialog{display:flex;flex-direction:column;width:min(440px,92vw);height:min(380px,88vh);min-height:0;padding:13px;background:var(--popover-bg);border:1px solid var(--popover-border);border-radius:14px;box-shadow:0 18px 48px rgba(15,23,42,.22);transition:border-color .25s,background-color .25s}
       .curve-top,.curve-bottom{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:none}.curve-top{margin-bottom:6px;font-size:12px;font-weight:700;letter-spacing:.06em}
       #curve-modal button{border:1px solid var(--btn-border);border-radius:7px;background:var(--btn-bg);color:var(--btn-text);padding:6px 10px;font:600 10.5px "Segoe UI",sans-serif;cursor:pointer;transition:all .16s ease}
       #curve-modal button:hover{background:var(--btn-bg-hover);border-color:var(--card-border-hover);transform:translateY(-1px)}#curve-modal button:active{transform:scale(.97)}#curve-modal button.primary{background:var(--btn-active-bg);border-color:var(--btn-active-border);color:var(--btn-active-text)}
@@ -2954,15 +3213,68 @@
       var NS='http://www.w3.org/2000/svg';
       var PADDING=8,DOT_RADIUS=4.5;
 
+      var DEFAULT_CURVES = {
+        quiet: {
+          cpu: [
+            { TemperatureCelsius: 35, FanPercent: 25 },
+            { TemperatureCelsius: 60, FanPercent: 35 },
+            { TemperatureCelsius: 80, FanPercent: 55 },
+            { TemperatureCelsius: 95, FanPercent: 80 }
+          ],
+          gpu: [
+            { TemperatureCelsius: 35, FanPercent: 25 },
+            { TemperatureCelsius: 60, FanPercent: 35 },
+            { TemperatureCelsius: 78, FanPercent: 55 },
+            { TemperatureCelsius: 90, FanPercent: 80 }
+          ]
+        },
+        cool: {
+          cpu: [
+            { TemperatureCelsius: 35, FanPercent: 40 },
+            { TemperatureCelsius: 55, FanPercent: 55 },
+            { TemperatureCelsius: 75, FanPercent: 78 },
+            { TemperatureCelsius: 90, FanPercent: 100 }
+          ],
+          gpu: [
+            { TemperatureCelsius: 35, FanPercent: 40 },
+            { TemperatureCelsius: 55, FanPercent: 55 },
+            { TemperatureCelsius: 72, FanPercent: 78 },
+            { TemperatureCelsius: 85, FanPercent: 100 }
+          ]
+        }
+      };
+
       var curves={cpu:[],gpu:[]};
       var activeFan='cpu';
       var kind='cool';
       var drag=-1,saving=false;
 
+      function postCurveMsg(cmd, extra){
+        if (typeof window.__omenSendCmd === 'function') {
+          window.__omenSendCmd(cmd, extra);
+          return;
+        }
+        if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+          window.chrome.webview.postMessage(Object.assign({ cmd: cmd }, extra || {}));
+        }
+      }
+
       function yMax(){return 100;}
       function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
       function points(){return curves[activeFan];}
       function setPoints(p){curves[activeFan]=p;}
+
+      function toArr(arr, fallback){
+        var src = Array.isArray(arr) && arr.length >= 2 ? arr : (fallback || []);
+        return src.map(function(p){
+          var tempVal = (p.TemperatureCelsius != null) ? p.TemperatureCelsius : ((p.temperatureCelsius != null) ? p.temperatureCelsius : p.temp);
+          var fanVal = (p.FanPercent != null) ? p.FanPercent : ((p.fanPercent != null) ? p.fanPercent : p.percent);
+          return {
+            TemperatureCelsius: clamp(Math.round(Number(tempVal) || 35), 35, 100),
+            FanPercent: clamp(Math.round(Number(fanVal) || 0), 0, yMax())
+          };
+        }).sort(function(a,b){return a.TemperatureCelsius-b.TemperatureCelsius;});
+      }
 
       function pointPixels(p,r){
         return {x:PADDING+(p.TemperatureCelsius-35)/65*(r.width-PADDING*2),y:PADDING+(yMax()-p.FanPercent)/yMax()*(r.height-PADDING*2)};
@@ -3034,6 +3346,24 @@
           dot.setAttribute('fill','#ffffff');dot.setAttribute('stroke',dotStroke);dot.setAttribute('stroke-width','1.8');dot.setAttribute('vector-effect','non-scaling-stroke');svg.appendChild(dot);
         }
       }
+      function openCurveDialog(m){
+        var src = m || {};
+        var rawKind = src.kind || src.curveKind || src.mode || kind;
+        kind = (String(rawKind).toLowerCase() === 'quiet') ? 'quiet' : 'cool';
+        var fallback = DEFAULT_CURVES[kind] || DEFAULT_CURVES.cool;
+        var ptsSrc = src.points || src.curve || src;
+        curves.cpu = toArr(ptsSrc ? ptsSrc.cpu : null, fallback.cpu);
+        curves.gpu = toArr(ptsSrc ? ptsSrc.gpu : null, fallback.gpu);
+        if (!src.isDefault) activeFan = 'cpu';
+        saving = false;
+        error.textContent = '';
+        applyKindTheme();
+        updateTabStyle();
+        modal.classList.add('open');
+        draw();
+      }
+      window.__omenOpenCurveModal = openCurveDialog;
+
       function switchTab(fan){
         if(saving)return;
         if(fan===activeFan)return;
@@ -3087,19 +3417,26 @@
       document.getElementById('curve-cancel').addEventListener('click',close);
       document.getElementById('curve-default').addEventListener('click',function(){
         if(saving)return;
-        if(window.chrome && window.chrome.webview){
-          window.chrome.webview.postMessage({cmd:'GET_DEFAULT_CURVE',payload:kind});
-        }
+        var fb = DEFAULT_CURVES[kind] || DEFAULT_CURVES.cool;
+        curves.cpu = toArr(null, fb.cpu);
+        curves.gpu = toArr(null, fb.gpu);
+        draw();
+        postCurveMsg('GET_DEFAULT_CURVE', { kind: kind, payload: kind });
       });
       document.getElementById('curve-save').addEventListener('click',function(){
         if(saving)return;
-        if(curves.cpu.length<2)return;
-        if(curves.gpu.length<2)return;
-        saving=true;error.textContent='저장 중...';
-        if(window.chrome && window.chrome.webview){
-          window.chrome.webview.postMessage({cmd:(kind==='quiet')?'SAVE_QUIET_CURVE':'SAVE_CUSTOM_CURVE',points:{cpu:curves.cpu,gpu:curves.gpu}});
-        }else{
-          saving=false;close();
+        if(curves.cpu.length<2 || curves.gpu.length<2){
+          error.textContent='CPU/GPU 커브 포인트를 2개 이상 지정해주세요.';
+          return;
+        }
+        saving=true;
+        error.textContent='저장 중...';
+        var saveCmd = (kind==='quiet') ? 'SAVE_QUIET_CURVE' : 'SAVE_CUSTOM_CURVE';
+        var ptsPayload = { cpu: curves.cpu, gpu: curves.gpu };
+        postCurveMsg(saveCmd, { kind: kind, points: ptsPayload, payload: ptsPayload });
+        if (!(window.chrome && window.chrome.webview)) {
+          saving=false;
+          close();
         }
       });
       document.addEventListener('keydown',function(ev){
@@ -3110,24 +3447,27 @@
       },true);
       if(window.chrome && window.chrome.webview){
         window.chrome.webview.addEventListener('message',function(ev){
-          var m=ev.data;
-          if(m){
-            if(m.cmd==='OPEN_CURVE'){
-              kind=(m.kind==='quiet')?'quiet':'cool';
-              function toArr(arr){
-                return Array.isArray(arr)?arr.map(function(p){return {TemperatureCelsius:Number(p.TemperatureCelsius),FanPercent:Math.min(Number(p.FanPercent),yMax())};}).sort(function(a,b){return a.TemperatureCelsius-b.TemperatureCelsius;}):[];
-              }
-              curves.cpu=toArr(m.points ? m.points.cpu : null);
-              curves.gpu=toArr(m.points ? m.points.gpu : null);
-              if(!m.isDefault) activeFan='cpu';
-              saving=false;error.textContent='';
-              applyKindTheme();
-              updateTabStyle();
-              modal.classList.add('open');draw();
-            }else if(m.cmd==='CURVE_SAVE_RESULT'){
-              saving=false;
-              if(m.ok)close();else error.textContent=m.error ? m.error : '저장 실패';
-            }
+          var raw = ev.data;
+          if(!raw || typeof raw !== 'object') return;
+          var m = (raw.payload && typeof raw.payload === 'object' && !Array.isArray(raw.payload) && !raw.points)
+            ? Object.assign({}, raw.payload, raw, { cmd: raw.cmd || raw.type })
+            : Object.assign({}, raw, { cmd: raw.cmd || raw.type });
+
+          if(m.cmd==='OPEN_CURVE' || m.cmd==='OPEN_QUIET_CURVE' || m.cmd==='OPEN_CUSTOM_CURVE'){
+            var resolvedKind = m.kind || (m.cmd==='OPEN_QUIET_CURVE' ? 'quiet' : (m.cmd==='OPEN_CUSTOM_CURVE' ? 'cool' : kind));
+            openCurveDialog(Object.assign({}, m, { kind: resolvedKind }));
+          }else if(m.cmd==='DEFAULT_CURVE' || m.cmd==='DEFAULT_CURVE_RESULT'){
+            var dk = m.kind || kind;
+            var fb = DEFAULT_CURVES[dk] || DEFAULT_CURVES.cool;
+            var dPts = m.points || m.curve || m;
+            curves.cpu = toArr(dPts ? dPts.cpu : null, fb.cpu);
+            curves.gpu = toArr(dPts ? dPts.gpu : null, fb.gpu);
+            error.textContent = '';
+            draw();
+          }else if(m.cmd==='CURVE_SAVE_RESULT'){
+            saving=false;
+            if(m.ok !== false) close();
+            else error.textContent=m.error ? m.error : '저장 실패';
           }
         });
       }

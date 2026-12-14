@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Diagnostics;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -9,6 +10,10 @@ namespace OmenMax16.Services
     {
         // HP OMEN 키 BIOS WMI 이벤트 코드 (0x21A5 = 8613)
         private const uint OmenKeyBiosEventData = 0x21A5;
+
+        // HP Fn+P 성능 프리셋 전환 BIOS WMI 이벤트 (EventID=27, EventData=7)
+        private const uint FnPresetEventId = 27;
+        private const uint FnPresetEventData = 7;
 
         // Win32 Low-Level Keyboard Hook 상수
         private const int WH_KEYBOARD_LL = 13;
@@ -45,7 +50,9 @@ namespace OmenMax16.Services
         private LowLevelKeyboardDelegate? _hookProc;
         private ManagementEventWatcher? _wmiWatcher;
         private DateTime _lastTriggeredUtc = DateTime.MinValue;
+        private DateTime _lastFnPresetTriggeredUtc = DateTime.MinValue;
         private readonly object _sync = new();
+        private bool _disposed;
 
         public bool IsEnabled { get; set; } = true;
         public bool SuppressSystemKey { get; set; } = true;
@@ -56,14 +63,26 @@ namespace OmenMax16.Services
         public event Action? OmenKeyPressed;
 
         /// <summary>
+        /// Fn+P 프리셋 전환 키가 감지되었을 때 발생
+        /// </summary>
+        public event Action? FnPresetKeyPressed;
+
+        /// <summary>
         /// 실기 디버깅용: 감지된 키/WMI 코드를 로그로 확인할 때 연결
         /// </summary>
         public event Action<string>? DiagnosticMessage;
 
         public void Start()
         {
+            if (_disposed) return;
             StartKeyboardHook();
             StartWmiBiosWatcher();
+        }
+
+        private void EmitDiagnostic(string message)
+        {
+            Debug.WriteLine(message);
+            DiagnosticMessage?.Invoke(message);
         }
 
         private void StartKeyboardHook()
@@ -76,12 +95,12 @@ namespace OmenMax16.Services
                 if (_hookHandle == IntPtr.Zero)
                 {
                     int err = Marshal.GetLastWin32Error();
-                    DiagnosticMessage?.Invoke($"[OmenKey] 전역 키 훅 초기화 실패 (Win32={err})");
+                    EmitDiagnostic($"[OmenKey] 전역 키 훅 초기화 실패 (Win32={err})");
                 }
             }
             catch (Exception ex)
             {
-                DiagnosticMessage?.Invoke($"[OmenKey] 전역 키 훅 초기화 실패: {ex.Message}");
+                EmitDiagnostic($"[OmenKey] 전역 키 훅 초기화 실패: {ex.Message}");
             }
         }
 
@@ -94,16 +113,17 @@ namespace OmenMax16.Services
                 _wmiWatcher = new ManagementEventWatcher(new ManagementScope(@"root\wmi"), query);
                 _wmiWatcher.EventArrived += OnWmiBiosEventArrived;
                 _wmiWatcher.Start();
+                EmitDiagnostic("[OmenKey] WMI hpqBEvnt 감시 시작됨");
             }
             catch (Exception ex)
             {
-                DiagnosticMessage?.Invoke($"[OmenKey] WMI hpqBEvnt 구독 생략: {ex.Message}");
+                EmitDiagnostic($"[OmenKey] WMI hpqBEvnt 구독 실패: {ex.Message}");
             }
         }
 
         private IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && IsEnabled)
+            if (nCode >= 0 && !_disposed && IsEnabled)
             {
                 int msg = wParam.ToInt32();
                 if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
@@ -113,12 +133,10 @@ namespace OmenMax16.Services
                     int scanCode = (int)info.scanCode;
                     bool isExtended = (info.flags & LLKHF_EXTENDED) != 0;
 
-                    // HP OMEN / Victus 계열에서 보고되는 OMEN 키 매핑
-                    // 1) LaunchApplication1 / LaunchApplication2 (일부 모델 매핑)
-                    // 2) 확장 스캔코드 0x21 (33) 또는 0x16 (22) + Extended 플래그
+                    // Keys.LaunchApplication2 (0xB7)는 표준 계산기 키이므로 제외하고,
+                    // LaunchApplication1 또는 확장 스캔코드(0x21 / 0x16)만 OMEN 키로 처리
                     bool isOmenKey =
                         keyCode == Keys.LaunchApplication1 ||
-                        keyCode == Keys.LaunchApplication2 ||
                         (isExtended && (scanCode == 0x21 || scanCode == 0x16) && Control.ModifierKeys == Keys.None);
 
                     if (isOmenKey)
@@ -133,25 +151,48 @@ namespace OmenMax16.Services
             return CallNextHookEx(_hookHandle, nCode, wParam, lParam);
         }
 
-        private void OnWmiBiosEventArrived(object sender, EventArrivedEventArgs e)
+        private static uint ReadUIntProperty(PropertyDataCollection props, string name)
         {
-            if (!IsEnabled) return;
-
             try
             {
-                var props = e.NewEvent.Properties;
-                uint eventId = props["eventId"]?.Value != null ? Convert.ToUInt32(props["eventId"].Value) : 0;
-                uint eventData = props["eventData"]?.Value != null ? Convert.ToUInt32(props["eventData"].Value) : 0;
-
-                // HP OMEN 전용 키 이벤트 (eventData == 0x21A5)
-                if (eventData == OmenKeyBiosEventData || (eventId == 4 && eventData == 0x21A5))
-                {
-                    TriggerDebounced($"WMI(eventId={eventId}, eventData=0x{eventData:X4})");
-                }
+                object? val = props[name]?.Value;
+                return val != null ? Convert.ToUInt32(val) : 0u;
             }
             catch
             {
-                // WMI 이벤트 속성 파싱 예외 무시
+                return 0u;
+            }
+        }
+
+       private void OnWmiBiosEventArrived(object sender, EventArrivedEventArgs e)
+        {
+            if (_disposed || !IsEnabled) return;
+
+            try
+            {
+                var props = e.NewEvent?.Properties;
+                if (props == null) return;
+
+                uint eventId = ReadUIntProperty(props, "eventId");
+                uint eventData = ReadUIntProperty(props, "eventData");
+
+                // 실기에서 Fn+P를 눌렀을 때 실제 들어오는 eventId / eventData 확인용
+                EmitDiagnostic($"[WMI hpqBEvnt] eventId={eventId} (0x{eventId:X}), eventData={eventData} (0x{eventData:X})");
+
+                if (eventData == OmenKeyBiosEventData || (eventId == 4 && eventData == OmenKeyBiosEventData))
+                {
+                    TriggerDebounced($"WMI(eventId={eventId}, eventData=0x{eventData:X4})");
+                    return;
+                }
+
+                if (eventId == FnPresetEventId && eventData == FnPresetEventData)
+                {
+                    TriggerFnPresetDebounced($"WMI(EventID={eventId}, EventData={eventData} / 0x{eventData:X})");
+                }
+            }
+            catch (Exception ex)
+            {
+                EmitDiagnostic($"[OmenKey] WMI 이벤트 처리 오류: {ex.Message}");
             }
         }
 
@@ -165,15 +206,35 @@ namespace OmenMax16.Services
                 _lastTriggeredUtc = now;
             }
 
-            DiagnosticMessage?.Invoke($"[OmenKey] 감지됨 via {source}");
+            EmitDiagnostic($"[OmenKey] 감지됨 via {source}");
             OmenKeyPressed?.Invoke();
+        }
+
+        private void TriggerFnPresetDebounced(string source)
+        {
+            lock (_sync)
+            {
+                var now = DateTime.UtcNow;
+                if ((now - _lastFnPresetTriggeredUtc).TotalMilliseconds < 350)
+                    return;
+                _lastFnPresetTriggeredUtc = now;
+            }
+
+            EmitDiagnostic($"[Fn+P] 감지됨 via {source}");
+            FnPresetKeyPressed?.Invoke();
         }
 
         public void Dispose()
         {
+            lock (_sync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+            }
+
             if (_hookHandle != IntPtr.Zero)
             {
-                UnhookWindowsHookEx(_hookHandle);
+                try { UnhookWindowsHookEx(_hookHandle); } catch { }
                 _hookHandle = IntPtr.Zero;
                 _hookProc = null;
             }

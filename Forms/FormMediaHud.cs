@@ -75,7 +75,7 @@ public sealed class FormMediaHud : Form
     private bool _smtcAvailable;
 
     private bool _isDark;
-    private bool _isGameActive;
+    private bool _isPolling;
     private string _lastLookupKey = "";
     private bool _isFetchingMeta;
     private bool _manualPlayingState;
@@ -114,9 +114,6 @@ public sealed class FormMediaHud : Form
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SizeNative { public int Cx; public int Cy; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RectNative { public int Left; public int Top; public int Right; public int Bottom; }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct BlendFunction
@@ -181,17 +178,8 @@ public sealed class FormMediaHud : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RectNative lpRect);
 
     #region Core Audio Session
 
@@ -199,8 +187,13 @@ public sealed class FormMediaHud : Form
     private enum ERole { eConsole = 0, eMultimedia = 1, eCommunications = 2 }
     private enum AudioSessionState { AudioSessionStateInactive = 0, AudioSessionStateActive = 1, AudioSessionStateExpired = 2 }
 
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MMDeviceEnumeratorCom { }
+    [DllImport("ole32.dll")]
+    private static extern int CoCreateInstance(
+        ref Guid rclsid,
+        IntPtr punkOuter,
+        uint dwClsContext,
+        ref Guid riid,
+        out IntPtr ppv);
 
     [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IMMDeviceEnumerator
@@ -218,8 +211,9 @@ public sealed class FormMediaHud : Form
     [Guid("77AA99A0-1BD6-484F-8BC0-2C6566038437"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IAudioSessionManager2
     {
-        int NotImpl1();
-        int NotImpl2();
+        int GetAudioSessionControl(IntPtr audioSessionGuid, uint streamFlags, out IAudioSessionControl sessionControl);
+        int RegisterAudioSessionNotification(IntPtr notification);
+        int UnregisterAudioSessionNotification(IntPtr notification);
         int GetSessionEnumerator(out IAudioSessionEnumerator SessionEnum);
     }
 
@@ -264,7 +258,21 @@ public sealed class FormMediaHud : Form
 
         try
         {
-            enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+            Guid clsidEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
+            Guid iidEnumerator = typeof(IMMDeviceEnumerator).GUID;
+            int hr = CoCreateInstance(ref clsidEnumerator, IntPtr.Zero, 23, ref iidEnumerator, out IntPtr enumeratorPtr);
+            if (hr != 0 || enumeratorPtr == IntPtr.Zero)
+                return null;
+
+            try
+            {
+                enumerator = (IMMDeviceEnumerator)Marshal.GetObjectForIUnknown(enumeratorPtr);
+            }
+            finally
+            {
+                Marshal.Release(enumeratorPtr);
+            }
+
             if (enumerator.GetDefaultAudioEndpoint(EDataFlow.eRender, ERole.eMultimedia, out device) != 0 || device == null)
                 return null;
 
@@ -279,26 +287,35 @@ public sealed class FormMediaHud : Form
             sessionEnum.GetCount(out int count);
             for (int i = 0; i < count; i++)
             {
-                if (sessionEnum.GetSession(i, out IAudioSessionControl ctrl) != 0) continue;
-                ctrl.GetState(out AudioSessionState state);
-                if (state != AudioSessionState.AudioSessionStateActive) continue;
-
-                if (string.IsNullOrWhiteSpace(targetProcName))
-                    return true;
-
-                if (ctrl is IAudioSessionControl2 ctrl2)
+                IAudioSessionControl? ctrl = null;
+                try
                 {
-                    ctrl2.GetProcessId(out uint pid);
-                    if (pid > 0)
+                    if (sessionEnum.GetSession(i, out ctrl) != 0 || ctrl == null) continue;
+                    ctrl.GetState(out AudioSessionState state);
+                    if (state != AudioSessionState.AudioSessionStateActive) continue;
+
+                    if (string.IsNullOrWhiteSpace(targetProcName))
+                        return true;
+
+                    if (ctrl is IAudioSessionControl2 ctrl2)
                     {
-                        try
+                        ctrl2.GetProcessId(out uint pid);
+                        if (pid > 0)
                         {
-                            string name = Process.GetProcessById((int)pid).ProcessName;
-                            if (string.Equals(name, targetProcName, StringComparison.OrdinalIgnoreCase))
-                                return true;
+                            try
+                            {
+                                using Process proc = Process.GetProcessById((int)pid);
+                                if (string.Equals(proc.ProcessName, targetProcName, StringComparison.OrdinalIgnoreCase))
+                                    return true;
+                            }
+                            catch { }
                         }
-                        catch { }
                     }
+                }
+                catch { }
+                finally
+                {
+                    if (ctrl != null) Marshal.ReleaseComObject(ctrl);
                 }
             }
 
@@ -310,10 +327,10 @@ public sealed class FormMediaHud : Form
         }
         finally
         {
-            if (sessionEnum != null) Marshal.ReleaseComObject(sessionEnum);
-            if (mgr != null) Marshal.ReleaseComObject(mgr);
-            if (device != null) Marshal.ReleaseComObject(device);
-            if (enumerator != null) Marshal.ReleaseComObject(enumerator);
+            if (sessionEnum != null) try { Marshal.ReleaseComObject(sessionEnum); } catch { }
+            if (mgr != null) try { Marshal.ReleaseComObject(mgr); } catch { }
+            if (device != null) try { Marshal.ReleaseComObject(device); } catch { }
+            if (enumerator != null) try { Marshal.ReleaseComObject(enumerator); } catch { }
         }
     }
 
@@ -343,163 +360,148 @@ public sealed class FormMediaHud : Form
         _hoverRevealTimer = new System.Windows.Forms.Timer { Interval = HoverRevealDelayMs };
         _hoverRevealTimer.Tick += (_, _) =>
         {
-            _hoverRevealTimer.Stop();
-            if (_isPointerInsideCard && !_controlsVisible && _isGameActive)
+            try
             {
-                _controlsVisible = true;
-                if (Visible) RenderHud(forceBackdropCapture: false);
+                _hoverRevealTimer.Stop();
+                if (IsDisposed) return;
+                if (_isPointerInsideCard && !_controlsVisible)
+                {
+                    _controlsVisible = true;
+                    if (Visible) RenderHud(forceBackdropCapture: false);
+                }
             }
+            catch { }
         };
 
         Load += async (_, _) =>
         {
-            await TryInitSmtcOnceAsync();
-            await RefreshMediaWindowTitleAsync();
+            try
+            {
+                if (IsDisposed) return;
+                if (!IsHandleCreated) CreateHandle();
+                RenderHud(forceBackdropCapture: true);
+                await TryInitSmtcOnceAsync();
+                await RefreshMediaWindowTitleAsync();
+            }
+            catch { }
         };
 
         _pollTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _pollTimer.Tick += async (_, _) => await RefreshMediaWindowTitleAsync();
+        _pollTimer.Tick += async (_, _) =>
+        {
+            try
+            {
+                if (IsDisposed) return;
+                await RefreshMediaWindowTitleAsync();
+            }
+            catch { }
+        };
         _pollTimer.Start();
 
         _marqueeTimer = new System.Windows.Forms.Timer { Interval = 30 };
         _marqueeTimer.Tick += (_, _) =>
         {
-            if (!Visible || !_isGameActive) return;
-            bool changed = StepMarquee(ref _titlePhase, ref _titleElapsedMs, ref _titleOffsetPx, _titleMaxScrollPx, _marqueeTimer.Interval);
-            changed |= StepMarquee(ref _artistPhase, ref _artistElapsedMs, ref _artistOffsetPx, _artistMaxScrollPx, _marqueeTimer.Interval);
-            if (changed) RenderHud(forceBackdropCapture: false);
+            try
+            {
+                if (IsDisposed || !Visible) return;
+                bool changed = StepMarquee(ref _titlePhase, ref _titleElapsedMs, ref _titleOffsetPx, _titleMaxScrollPx, _marqueeTimer.Interval);
+                changed |= StepMarquee(ref _artistPhase, ref _artistElapsedMs, ref _artistOffsetPx, _artistMaxScrollPx, _marqueeTimer.Interval);
+                if (changed) RenderHud(forceBackdropCapture: false);
+            }
+            catch { }
         };
         _marqueeTimer.Start();
     }
 
     public void SetDarkTheme(bool isDark)
     {
-        if (_isDark == isDark) return;
-        _isDark = isDark;
-        if (IsHandleCreated && Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
+        try
+        {
+            if (_isDark == isDark) return;
+            _isDark = isDark;
+            if (!IsDisposed && IsHandleCreated && Visible) RenderHud(forceBackdropCapture: false);
+        }
+        catch { }
     }
 
     protected override void OnShown(EventArgs e)
     {
-        base.OnShown(e);
-        if (!IsHandleCreated) CreateHandle();
-        UpdateGameVisibilityAndRender(forceBackdropCapture: true);
-    }
-
-    private static bool IsGameWindowActive()
-    {
-        IntPtr hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd))
-            return false;
-
-        uint currentPid = (uint)Environment.ProcessId;
-        GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid == currentPid)
-            return false;
-
-        var clsSb = new StringBuilder(128);
-        GetClassName(hwnd, clsSb, clsSb.Capacity);
-        string cls = clsSb.ToString();
-        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "ApplicationManager_WindowsShellContainerWindow")
-            return false;
-
-        string procName = "";
-        try { procName = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
-        catch { return false; }
-
-        if (procName is "explorer" or "dwm" or "searchhost" or "startmenuexperiencehost" or
-            "textinputhost" or "applicationframehost" or "shellexperiencehost" or
-            "chrome" or "msedge" or "whale" or "firefox" or "brave" or "opera" or
-            "code" or "devenv" or "windowsterminal" or "cmd" or "powershell" or "pwsh" or
-            "discord" or "slack" or "kakaotalk" or "spotify" or "steam" or "steamwebhelper" or
-            "epicgameslauncher" or "riotclientservices" or "taskmgr" or "notepad")
+        try
         {
-            return false;
+            base.OnShown(e);
+            if (IsDisposed) return;
+            if (!IsHandleCreated) CreateHandle();
+            RenderHud(forceBackdropCapture: true);
+            _ = SafeRunAsync(RefreshMediaWindowTitleAsync);
         }
-
-        if (!GetWindowRect(hwnd, out RectNative rect))
-            return false;
-
-        int w = rect.Right - rect.Left;
-        int h = rect.Bottom - rect.Top;
-        if (w < 640 || h < 480)
-            return false;
-
-        Screen scr = Screen.FromHandle(hwnd);
-        Rectangle bounds = scr.Bounds;
-
-        bool coversScreen =
-            Math.Abs(rect.Left - bounds.Left) <= 4 &&
-            Math.Abs(rect.Top - bounds.Top) <= 4 &&
-            Math.Abs(rect.Right - bounds.Right) <= 4 &&
-            Math.Abs(rect.Bottom - bounds.Bottom) <= 4;
-
-        bool largeGameWindow = w >= (int)(bounds.Width * 0.75) && h >= (int)(bounds.Height * 0.75);
-        return coversScreen || largeGameWindow;
+        catch { }
     }
 
-    private void HideHudOverlay()
+    protected override void OnVisibleChanged(EventArgs e)
     {
-        ResetHoverState();
-        _cachedBackdropKey = "";
-        _cachedBackdrop?.Dispose();
-        _cachedBackdrop = null;
-
-        if (IsHandleCreated)
-            SetWindowAlpha(0);
-
-        if (Visible)
-            Hide();
-    }
-
-    private void UpdateGameVisibilityAndRender(bool forceBackdropCapture)
-    {
-        if (IsDisposed) return;
-
-        bool gameActive = IsGameWindowActive();
-        if (!gameActive)
+        try
         {
-            _isGameActive = false;
-            HideHudOverlay();
-            return;
+            base.OnVisibleChanged(e);
+            if (IsDisposed) return;
+            if (Visible)
+            {
+                if (!IsHandleCreated) CreateHandle();
+                RenderHud(forceBackdropCapture: true);
+            }
+            else
+            {
+                ResetHoverState();
+                if (IsHandleCreated) SetWindowAlpha(0);
+            }
         }
+        catch { }
+    }
 
-        _isGameActive = true;
-        if (!IsHandleCreated) CreateHandle();
-        if (!Visible) Show();
-        RenderHud(forceBackdropCapture);
+    private static async Task SafeRunAsync(Func<Task> action)
+    {
+        try { await action(); } catch { }
     }
 
     private void SetWindowAlpha(byte alpha)
     {
         if (IsDisposed || !IsHandleCreated) return;
 
-        SizeNative size = new() { Cx = Math.Max(1, Width), Cy = Math.Max(1, Height) };
-        PointNative srcPt = new() { X = 0, Y = 0 };
-        PointNative dstPt = new() { X = Left, Y = Top };
-        BlendFunction blend = new()
-        {
-            BlendOp = AcSrcOver,
-            BlendFlags = 0,
-            SourceConstantAlpha = alpha,
-            AlphaFormat = AcSrcAlpha
-        };
-
-        IntPtr screenDc = GetDC(IntPtr.Zero);
-        IntPtr memDc = CreateCompatibleDC(screenDc);
-        using var dummy = new Bitmap(1, 1, PixelFormat.Format32bppPArgb);
-        IntPtr hBitmap = dummy.GetHbitmap(Color.FromArgb(0));
-        IntPtr oldBitmap = SelectObject(memDc, hBitmap);
+        IntPtr screenDc = IntPtr.Zero;
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr hBitmap = IntPtr.Zero;
+        IntPtr oldBitmap = IntPtr.Zero;
         try
         {
+            SizeNative size = new() { Cx = Math.Max(1, Width), Cy = Math.Max(1, Height) };
+            PointNative srcPt = new() { X = 0, Y = 0 };
+            PointNative dstPt = new() { X = Left, Y = Top };
+            BlendFunction blend = new()
+            {
+                BlendOp = AcSrcOver,
+                BlendFlags = 0,
+                SourceConstantAlpha = alpha,
+                AlphaFormat = AcSrcAlpha
+            };
+
+            screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return;
+            memDc = CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) return;
+
+            using var dummy = new Bitmap(1, 1, PixelFormat.Format32bppPArgb);
+            hBitmap = dummy.GetHbitmap(Color.FromArgb(0));
+            if (hBitmap == IntPtr.Zero) return;
+
+            oldBitmap = SelectObject(memDc, hBitmap);
             UpdateLayeredWindow(Handle, screenDc, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, UlwAlpha);
         }
+        catch { }
         finally
         {
-            if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
-            if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
-            DeleteDC(memDc);
-            ReleaseDC(IntPtr.Zero, screenDc);
+            if (memDc != IntPtr.Zero && oldBitmap != IntPtr.Zero) try { SelectObject(memDc, oldBitmap); } catch { }
+            if (hBitmap != IntPtr.Zero) try { DeleteObject(hBitmap); } catch { }
+            if (memDc != IntPtr.Zero) try { DeleteDC(memDc); } catch { }
+            if (screenDc != IntPtr.Zero) try { ReleaseDC(IntPtr.Zero, screenDc); } catch { }
         }
     }
 
@@ -537,42 +539,46 @@ public sealed class FormMediaHud : Form
     {
         var old = _thumbBitmap;
         _thumbBitmap = nextBmp;
-        old?.Dispose();
+        try { old?.Dispose(); } catch { }
     }
 
     private static void RecalculateMarquee(
         Graphics g, Font font, int boxWidth, string text,
         ref int textWidthPx, ref int maxScrollPx, ref ScrollPhase phase, ref int elapsedMs, ref float offsetPx)
     {
-        if (textWidthPx > 0 || string.IsNullOrEmpty(text) || boxWidth <= 0) return;
-
-        Size measured = TextRenderer.MeasureText(
-            g, text, font, new Size(int.MaxValue, font.Height + 6),
-            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-
-        textWidthPx = measured.Width;
-        int overflow = textWidthPx - boxWidth;
-        if (overflow > 2)
+        try
         {
-            maxScrollPx = overflow + 18;
-            phase = ScrollPhase.PauseStart;
-            elapsedMs = 0;
-            offsetPx = 0f;
+            if (textWidthPx > 0 || string.IsNullOrEmpty(text) || boxWidth <= 0) return;
+
+            Size measured = TextRenderer.MeasureText(
+                g, text, font, new Size(int.MaxValue, Math.Max(1, font.Height + 6)),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+
+            textWidthPx = measured.Width;
+            int overflow = textWidthPx - boxWidth;
+            if (overflow > 2)
+            {
+                maxScrollPx = overflow + 18;
+                phase = ScrollPhase.PauseStart;
+                elapsedMs = 0;
+                offsetPx = 0f;
+            }
+            else
+            {
+                maxScrollPx = 0;
+                phase = ScrollPhase.Idle;
+                elapsedMs = 0;
+                offsetPx = 0f;
+            }
         }
-        else
-        {
-            maxScrollPx = 0;
-            phase = ScrollPhase.Idle;
-            elapsedMs = 0;
-            offsetPx = 0f;
-        }
+        catch { }
     }
 
     private static bool StepMarquee(
         ref ScrollPhase phase, ref int elapsedMs, ref float offsetPx, int maxScrollPx, int deltaMs)
     {
         if (phase == ScrollPhase.Idle || maxScrollPx <= 0) return false;
-        elapsedMs += deltaMs;
+        elapsedMs += Math.Max(0, deltaMs);
 
         switch (phase)
         {
@@ -585,7 +591,7 @@ public sealed class FormMediaHud : Form
                 return false;
 
             case ScrollPhase.Scrolling:
-                offsetPx += 38f * (deltaMs / 1000f);
+                offsetPx += 38f * (Math.Max(0, deltaMs) / 1000f);
                 if (offsetPx >= maxScrollPx)
                 {
                     offsetPx = maxScrollPx;
@@ -631,8 +637,12 @@ public sealed class FormMediaHud : Form
 
     private static void PressMediaKeyFallback(byte vk)
     {
-        keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
-        keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero);
+        try
+        {
+            keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY, UIntPtr.Zero);
+            keybd_event(vk, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, UIntPtr.Zero);
+        }
+        catch { }
     }
 
     private async Task SendPrevAsync()
@@ -679,7 +689,7 @@ public sealed class FormMediaHud : Form
         PressMediaKeyFallback(VK_MEDIA_PLAY_PAUSE);
         _manualPlayingState = !_manualPlayingState;
         SetPlayingState(_manualPlayingState);
-        if (Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
+        if (!IsDisposed && Visible) RenderHud(forceBackdropCapture: false);
     }
 
     private async Task SendNextAsync()
@@ -704,21 +714,26 @@ public sealed class FormMediaHud : Form
 
     private static string CleanMediaTitle(string rawTitle)
     {
-        string cleaned = Regex.Replace(rawTitle, @"^\(\d+\)\s*", "");
-        cleaned = Regex.Replace(cleaned, @"\s*-\s*(YouTube|NAVER Whale|웨일|Google Chrome|Microsoft Edge).*$", "", RegexOptions.IgnoreCase);
-        return cleaned.Trim();
-    }
-
-    private async Task RefreshMediaWindowTitleAsync()
-    {
+        if (string.IsNullOrWhiteSpace(rawTitle)) return "";
         try
         {
-            if (!IsGameWindowActive())
-            {
-                _isGameActive = false;
-                HideHudOverlay();
-                return;
-            }
+            string cleaned = Regex.Replace(rawTitle, @"^\(\d+\)\s*", "");
+            cleaned = Regex.Replace(cleaned, @"\s*-\s*(YouTube|NAVER Whale|웨일|Google Chrome|Microsoft Edge).*$", "", RegexOptions.IgnoreCase);
+            return cleaned.Trim();
+        }
+        catch
+        {
+            return rawTitle.Trim();
+        }
+    }
+
+    public async Task RefreshMediaWindowTitleAsync()
+    {
+        if (IsDisposed || _isPolling) return;
+        _isPolling = true;
+        try
+        {
+            if (IsDisposed) return;
 
             bool handledBySmtc = false;
             if (_smtcAvailable && _smtcManager != null)
@@ -751,7 +766,7 @@ public sealed class FormMediaHud : Form
                                     SetTitleText(title);
                                     SetArtistText(string.IsNullOrWhiteSpace(artist) ? "-" : artist);
                                     if (props.Thumbnail != null)
-                                        _ = LoadSmtcThumbnailAsync(props.Thumbnail, key);
+                                        _ = SafeRunAsync(() => LoadSmtcThumbnailAsync(props.Thumbnail, key));
                                 }
                                 handledBySmtc = true;
                             }
@@ -763,7 +778,7 @@ public sealed class FormMediaHud : Form
 
             if (handledBySmtc)
             {
-                UpdateGameVisibilityAndRender(forceBackdropCapture: true);
+                if (!IsDisposed && Visible) RenderHud(forceBackdropCapture: false);
                 return;
             }
 
@@ -771,40 +786,55 @@ public sealed class FormMediaHud : Form
             string detectedProc = "";
             bool isYouTube = false;
 
-            EnumWindows((hWnd, _) =>
+            try
             {
-                if (!IsWindowVisible(hWnd)) return true;
-
-                var sb = new StringBuilder(256);
-                if (GetWindowText(hWnd, sb, sb.Capacity) <= 0) return true;
-                string title = sb.ToString().Trim();
-                if (string.IsNullOrWhiteSpace(title)) return true;
-
-                GetWindowThreadProcessId(hWnd, out uint pid);
-                string procName = "";
-                try { procName = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
-                catch { }
-
-                bool hasYouTube = title.Contains("YouTube", StringComparison.OrdinalIgnoreCase);
-                bool isDedicatedPlayer = procName is "spotify" or "foobar2000" or "musicbee" or "aimp" or "vlc" or "wmplayer";
-                bool isMusicService =
-                    hasYouTube ||
-                    title.Contains("Spotify", StringComparison.OrdinalIgnoreCase) ||
-                    title.Contains("멜론", StringComparison.OrdinalIgnoreCase) ||
-                    title.Contains("벅스", StringComparison.OrdinalIgnoreCase) ||
-                    title.Contains("지니", StringComparison.OrdinalIgnoreCase) ||
-                    title.Contains("SoundCloud", StringComparison.OrdinalIgnoreCase);
-
-                if (isDedicatedPlayer || isMusicService)
+                EnumWindows((hWnd, _) =>
                 {
-                    detectedTitle = CleanMediaTitle(title);
-                    detectedProc = procName;
-                    isYouTube = hasYouTube;
-                    return false;
-                }
+                    try
+                    {
+                        if (!IsWindowVisible(hWnd)) return true;
 
-                return true;
-            }, IntPtr.Zero);
+                        var sb = new StringBuilder(256);
+                        if (GetWindowText(hWnd, sb, sb.Capacity) <= 0) return true;
+                        string title = sb.ToString().Trim();
+                        if (string.IsNullOrWhiteSpace(title)) return true;
+
+                        GetWindowThreadProcessId(hWnd, out uint pid);
+                        string procName = "";
+                        if (pid > 0)
+                        {
+                            try
+                            {
+                                using Process p = Process.GetProcessById((int)pid);
+                                procName = p.ProcessName.ToLowerInvariant();
+                            }
+                            catch { }
+                        }
+
+                        bool hasYouTube = title.Contains("YouTube", StringComparison.OrdinalIgnoreCase);
+                        bool isDedicatedPlayer = procName is "spotify" or "foobar2000" or "musicbee" or "aimp" or "vlc" or "wmplayer";
+                        bool isMusicService =
+                            hasYouTube ||
+                            title.Contains("Spotify", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("멜론", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("벅스", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("지니", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("SoundCloud", StringComparison.OrdinalIgnoreCase);
+
+                        if (isDedicatedPlayer || isMusicService)
+                        {
+                            detectedTitle = CleanMediaTitle(title);
+                            detectedProc = procName;
+                            isYouTube = hasYouTube;
+                            return false;
+                        }
+                    }
+                    catch { }
+
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
 
             bool? procAudioPlaying = IsAnyActiveAudioSession(detectedProc);
             bool? anyAudioPlaying = IsAnyActiveAudioSession("");
@@ -830,7 +860,7 @@ public sealed class FormMediaHud : Form
 
                     if (isYouTube && !_isFetchingMeta)
                     {
-                        _ = UpdateYouTubeMetaAsync(detectedTitle, lookupKey);
+                        _ = SafeRunAsync(() => UpdateYouTubeMetaAsync(detectedTitle, lookupKey));
                     }
                     else if (!isYouTube)
                     {
@@ -848,9 +878,13 @@ public sealed class FormMediaHud : Form
                 ReplaceThumbnail(null);
             }
 
-            UpdateGameVisibilityAndRender(forceBackdropCapture: true);
+            if (!IsDisposed && Visible) RenderHud(forceBackdropCapture: false);
         }
         catch { }
+        finally
+        {
+            _isPolling = false;
+        }
     }
 
     private async Task LoadSmtcThumbnailAsync(IRandomAccessStreamReference thumbRef, string key)
@@ -862,7 +896,7 @@ public sealed class FormMediaHud : Form
             using var ms = new MemoryStream();
             await netStream.CopyToAsync(ms);
             ms.Position = 0;
-            using var loaded = Image.FromStream(ms);
+            using Image loaded = Image.FromStream(ms);
             var bmp = new Bitmap(loaded);
 
             if (key != _lastLookupKey || IsDisposed)
@@ -871,8 +905,27 @@ public sealed class FormMediaHud : Form
                 return;
             }
 
-            ReplaceThumbnail(bmp);
-            if (Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
+            if (IsHandleCreated && !IsDisposed)
+            {
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (key != _lastLookupKey || IsDisposed)
+                        {
+                            bmp.Dispose();
+                            return;
+                        }
+                        ReplaceThumbnail(bmp);
+                        if (Visible) RenderHud(forceBackdropCapture: false);
+                    }));
+                }
+                catch { bmp.Dispose(); }
+            }
+            else
+            {
+                bmp.Dispose();
+            }
         }
         catch { }
     }
@@ -904,32 +957,36 @@ public sealed class FormMediaHud : Form
 
             string thumbUrl = $"https://i.ytimg.com/vi/{videoId}/hqdefault.jpg";
             byte[] bytes = await Http.GetByteArrayAsync(thumbUrl);
-            if (lookupKey != _lastLookupKey || IsDisposed) return;
+            if (lookupKey != _lastLookupKey || IsDisposed || bytes.Length == 0) return;
 
             using var ms = new MemoryStream(bytes);
-            using var loaded = Image.FromStream(ms);
+            using Image loaded = Image.FromStream(ms);
             var bmp = new Bitmap(loaded);
 
             if (IsHandleCreated && !IsDisposed)
             {
-                BeginInvoke(new Action(() =>
+                try
                 {
-                    if (lookupKey != _lastLookupKey || IsDisposed)
+                    BeginInvoke(new Action(() =>
                     {
-                        bmp.Dispose();
-                        return;
-                    }
+                        if (lookupKey != _lastLookupKey || IsDisposed)
+                        {
+                            bmp.Dispose();
+                            return;
+                        }
 
-                    if (!string.IsNullOrWhiteSpace(oembedTitle))
-                        SetTitleText(oembedTitle!);
+                        if (!string.IsNullOrWhiteSpace(oembedTitle))
+                            SetTitleText(oembedTitle!);
 
-                    SetArtistText(!string.IsNullOrWhiteSpace(channelName)
-                        ? channelName!
-                        : "YouTube");
+                        SetArtistText(!string.IsNullOrWhiteSpace(channelName)
+                            ? channelName!
+                            : "YouTube");
 
-                    ReplaceThumbnail(bmp);
-                    if (Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
-                }));
+                        ReplaceThumbnail(bmp);
+                        if (Visible) RenderHud(forceBackdropCapture: false);
+                    }));
+                }
+                catch { bmp.Dispose(); }
             }
             else
             {
@@ -969,349 +1026,402 @@ public sealed class FormMediaHud : Form
 
     private void UpdateHoverState(Point clientPt)
     {
-        if (!_isGameActive) return;
+        try
+        {
+            bool inside = _cardRect.Contains(clientPt);
+            if (inside && !_isPointerInsideCard)
+            {
+                _isPointerInsideCard = true;
+                _hoverRevealTimer.Stop();
+                _hoverRevealTimer.Start();
+            }
+            else if (!inside && _isPointerInsideCard)
+            {
+                ResetHoverState();
+            }
 
-        bool inside = _cardRect.Contains(clientPt);
-        if (inside && !_isPointerInsideCard)
-        {
-            _isPointerInsideCard = true;
-            _hoverRevealTimer.Stop();
-            _hoverRevealTimer.Start();
+            MediaButtonId nextHover = HitTestButton(clientPt);
+            if (nextHover != _hoveredButton)
+            {
+                _hoveredButton = nextHover;
+                Cursor = _hoveredButton != MediaButtonId.None ? Cursors.Hand : Cursors.Default;
+                if (_controlsVisible && Visible) RenderHud(forceBackdropCapture: false);
+            }
         }
-        else if (!inside && _isPointerInsideCard)
-        {
-            ResetHoverState();
-        }
-
-        MediaButtonId nextHover = HitTestButton(clientPt);
-        if (nextHover != _hoveredButton)
-        {
-            _hoveredButton = nextHover;
-            Cursor = _hoveredButton != MediaButtonId.None ? Cursors.Hand : Cursors.Default;
-            if (_controlsVisible && Visible) RenderHud(forceBackdropCapture: false);
-        }
+        catch { }
     }
 
     private void ResetHoverState()
     {
-        _hoverRevealTimer.Stop();
-        bool wasVisible = _controlsVisible;
-        bool hadHover = _hoveredButton != MediaButtonId.None || _pressedButton != MediaButtonId.None;
+        try
+        {
+            _hoverRevealTimer.Stop();
+            bool wasVisible = _controlsVisible;
+            bool hadHover = _hoveredButton != MediaButtonId.None || _pressedButton != MediaButtonId.None;
 
-        _isPointerInsideCard = false;
-        _controlsVisible = false;
-        _hoveredButton = MediaButtonId.None;
-        _pressedButton = MediaButtonId.None;
-        Cursor = Cursors.Default;
+            _isPointerInsideCard = false;
+            _controlsVisible = false;
+            _hoveredButton = MediaButtonId.None;
+            _pressedButton = MediaButtonId.None;
+            Cursor = Cursors.Default;
 
-        if ((wasVisible || hadHover) && Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
+            if ((wasVisible || hadHover) && !IsDisposed && Visible) RenderHud(forceBackdropCapture: false);
+        }
+        catch { }
     }
 
     private void EnsureMouseLeaveTracked()
     {
-        if (_trackingMouseLeave || !IsHandleCreated) return;
-        var tme = new TrackMouseEventNativeStruct
+        if (_trackingMouseLeave || IsDisposed || !IsHandleCreated) return;
+        try
         {
-            cbSize = (uint)Marshal.SizeOf<TrackMouseEventNativeStruct>(),
-            dwFlags = TmeLeave,
-            hwndTrack = Handle
-        };
-        if (TrackMouseEventApi(ref tme))
-            _trackingMouseLeave = true;
+            var tme = new TrackMouseEventNativeStruct
+            {
+                cbSize = (uint)Marshal.SizeOf<TrackMouseEventNativeStruct>(),
+                dwFlags = TmeLeave,
+                hwndTrack = Handle
+            };
+            if (TrackMouseEventApi(ref tme))
+                _trackingMouseLeave = true;
+        }
+        catch { }
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == WmMouseMove)
+        try
         {
-            EnsureMouseLeaveTracked();
-            short x = (short)(m.LParam.ToInt64() & 0xFFFF);
-            short y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
-            UpdateHoverState(new Point(x, y));
-        }
-        else if (m.Msg == WmMouseLeave)
-        {
-            _trackingMouseLeave = false;
-            ResetHoverState();
-        }
-        else if (m.Msg == WmLButtonDown)
-        {
-            short x = (short)(m.LParam.ToInt64() & 0xFFFF);
-            short y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
-            MediaButtonId hit = HitTestButton(new Point(x, y));
-            if (hit != MediaButtonId.None)
+            if (m.Msg == WmMouseMove)
             {
-                _pressedButton = hit;
-                if (Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
-                return;
+                EnsureMouseLeaveTracked();
+                short x = (short)(m.LParam.ToInt64() & 0xFFFF);
+                short y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
+                UpdateHoverState(new Point(x, y));
             }
-        }
-        else if (m.Msg == WmLButtonUp)
-        {
-            short x = (short)(m.LParam.ToInt64() & 0xFFFF);
-            short y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
-            MediaButtonId hit = HitTestButton(new Point(x, y));
-            MediaButtonId pressed = _pressedButton;
-            _pressedButton = MediaButtonId.None;
-
-            if (pressed != MediaButtonId.None)
+            else if (m.Msg == WmMouseLeave)
             {
-                if (Visible && _isGameActive) RenderHud(forceBackdropCapture: false);
-                if (hit == pressed)
+                _trackingMouseLeave = false;
+                ResetHoverState();
+            }
+            else if (m.Msg == WmLButtonDown)
+            {
+                short x = (short)(m.LParam.ToInt64() & 0xFFFF);
+                short y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
+                MediaButtonId hit = HitTestButton(new Point(x, y));
+                if (hit != MediaButtonId.None)
                 {
-                    _ = pressed switch
-                    {
-                        MediaButtonId.Prev => SendPrevAsync(),
-                        MediaButtonId.PlayPause => SendPlayPauseAsync(),
-                        MediaButtonId.Next => SendNextAsync(),
-                        _ => Task.CompletedTask
-                    };
+                    _pressedButton = hit;
+                    if (Visible) RenderHud(forceBackdropCapture: false);
+                    return;
                 }
-                return;
+            }
+            else if (m.Msg == WmLButtonUp)
+            {
+                short x = (short)(m.LParam.ToInt64() & 0xFFFF);
+                short y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF);
+                MediaButtonId hit = HitTestButton(new Point(x, y));
+                MediaButtonId pressed = _pressedButton;
+                _pressedButton = MediaButtonId.None;
+
+                if (pressed != MediaButtonId.None)
+                {
+                    if (Visible) RenderHud(forceBackdropCapture: false);
+                    if (hit == pressed)
+                    {
+                        _ = SafeRunAsync(() => pressed switch
+                        {
+                            MediaButtonId.Prev => SendPrevAsync(),
+                            MediaButtonId.PlayPause => SendPlayPauseAsync(),
+                            MediaButtonId.Next => SendNextAsync(),
+                            _ => Task.CompletedTask
+                        });
+                    }
+                    return;
+                }
             }
         }
+        catch { }
 
         base.WndProc(ref m);
     }
 
     private static Bitmap CaptureBlurredBackdrop(int screenX, int screenY, int width, int height)
     {
-        var full = new Bitmap(Math.Max(1, width), Math.Max(1, height), PixelFormat.Format32bppArgb);
-        IntPtr screenDc = GetDC(IntPtr.Zero);
-        using (var gFull = Graphics.FromImage(full))
+        int w = Math.Max(1, width);
+        int h = Math.Max(1, height);
+        var full = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        IntPtr screenDc = IntPtr.Zero;
+        try
         {
-            IntPtr dstDc = gFull.GetHdc();
-            BitBlt(dstDc, 0, 0, full.Width, full.Height, screenDc, screenX, screenY, Srccopy);
-            gFull.ReleaseHdc(dstDc);
-        }
-        ReleaseDC(IntPtr.Zero, screenDc);
+            screenDc = GetDC(IntPtr.Zero);
+            if (screenDc != IntPtr.Zero)
+            {
+                using var gFull = Graphics.FromImage(full);
+                IntPtr dstDc = gFull.GetHdc();
+                try
+                {
+                    BitBlt(dstDc, 0, 0, w, h, screenDc, screenX, screenY, Srccopy);
+                }
+                finally
+                {
+                    gFull.ReleaseHdc(dstDc);
+                }
+            }
 
-        int downW = Math.Max(8, full.Width / 10);
-        int downH = Math.Max(8, full.Height / 10);
-        using var tinyA = new Bitmap(downW, downH, PixelFormat.Format32bppArgb);
-        using (var gA = Graphics.FromImage(tinyA))
+            int downW = Math.Max(8, w / 10);
+            int downH = Math.Max(8, h / 10);
+            using var tinyA = new Bitmap(downW, downH, PixelFormat.Format32bppArgb);
+            using (var gA = Graphics.FromImage(tinyA))
+            {
+                gA.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                gA.DrawImage(full, 0, 0, downW, downH);
+            }
+
+            using var tinyB = new Bitmap(downW, downH, PixelFormat.Format32bppArgb);
+            using (var gB = Graphics.FromImage(tinyB))
+            {
+                gB.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                gB.DrawImage(tinyA, new Rectangle(0, 0, downW, downH));
+            }
+
+            var blurred = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+            using (var gOut = Graphics.FromImage(blurred))
+            {
+                gOut.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                gOut.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                gOut.DrawImage(tinyB, new Rectangle(0, 0, blurred.Width, blurred.Height));
+            }
+
+            return blurred;
+        }
+        catch
         {
-            gA.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            gA.DrawImage(full, 0, 0, downW, downH);
+            return new Bitmap(w, h, PixelFormat.Format32bppPArgb);
         }
-
-        using var tinyB = new Bitmap(downW, downH, PixelFormat.Format32bppArgb);
-        using (var gB = Graphics.FromImage(tinyB))
+        finally
         {
-            gB.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            gB.DrawImage(tinyA, new Rectangle(0, 0, downW, downH));
+            if (screenDc != IntPtr.Zero) try { ReleaseDC(IntPtr.Zero, screenDc); } catch { }
+            try { full.Dispose(); } catch { }
         }
-
-        var blurred = new Bitmap(full.Width, full.Height, PixelFormat.Format32bppPArgb);
-        using (var gOut = Graphics.FromImage(blurred))
-        {
-            gOut.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            gOut.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            gOut.DrawImage(tinyB, new Rectangle(0, 0, blurred.Width, blurred.Height));
-        }
-
-        full.Dispose();
-        return blurred;
     }
 
     private void RenderHud(bool forceBackdropCapture)
     {
-        if (IsDisposed || !IsHandleCreated || !_isGameActive) return;
+        if (IsDisposed || !IsHandleCreated) return;
 
-        float scale = Math.Max(1f, (DeviceDpi > 0 ? DeviceDpi : 96) / 96f);
+        IntPtr screenDc = IntPtr.Zero;
+        IntPtr memDc = IntPtr.Zero;
+        IntPtr hBitmap = IntPtr.Zero;
+        IntPtr oldBitmap = IntPtr.Zero;
 
-        int shadowPad = (int)Math.Round(8 * scale);
-        int cardWidth = (int)Math.Round(276 * scale);
-        int cardHeight = _controlsVisible ? (int)Math.Round(100 * scale) : (int)Math.Round(76 * scale);
-        int bmpWidth = cardWidth + shadowPad * 2;
-        int bmpHeight = cardHeight + shadowPad * 2;
-        float radius = 18f * scale;
-
-        Rectangle wa = Screen.PrimaryScreen?.WorkingArea ?? Screen.FromPoint(Cursor.Position).WorkingArea;
-        int dstX = wa.Right - bmpWidth - (int)Math.Round(18 * scale);
-        int dstY = wa.Top + (int)Math.Round(210 * scale);
-
-        string backdropKey = $"{dstX},{dstY},{bmpWidth},{bmpHeight}";
-        if (forceBackdropCapture || _cachedBackdrop == null || _cachedBackdropKey != backdropKey)
+        try
         {
-            SetWindowAlpha(0);
-            _cachedBackdrop?.Dispose();
-            _cachedBackdrop = CaptureBlurredBackdrop(dstX, dstY, bmpWidth, bmpHeight);
-            _cachedBackdropKey = backdropKey;
-        }
+            float scale = Math.Max(1f, (DeviceDpi > 0 ? DeviceDpi : 96) / 96f);
 
-        Bitmap backdrop = _cachedBackdrop;
+            int shadowPad = Math.Max(1, (int)Math.Round(8 * scale));
+            int cardWidth = Math.Max(40, (int)Math.Round(276 * scale));
+            int cardHeight = Math.Max(30, _controlsVisible ? (int)Math.Round(100 * scale) : (int)Math.Round(76 * scale));
+            int bmpWidth = cardWidth + shadowPad * 2;
+            int bmpHeight = cardHeight + shadowPad * 2;
+            float radius = 18f * scale;
 
-        Color glassTint = _isDark
-            ? Color.FromArgb(56, 18, 22, 34)
-            : Color.FromArgb(64, 255, 255, 255);
-        Color sheenTop = _isDark
-            ? Color.FromArgb(42, 255, 255, 255)
-            : Color.FromArgb(115, 255, 255, 255);
-        Color rimHighlight = _isDark
-            ? Color.FromArgb(135, 255, 255, 255)
-            : Color.FromArgb(215, 255, 255, 255);
-        Color outerStroke = _isDark
-            ? Color.FromArgb(85, 255, 255, 255)
-            : Color.FromArgb(75, 15, 23, 42);
-        Color primaryInk = _isDark
-            ? Color.FromArgb(255, 255, 255)
-            : Color.FromArgb(15, 23, 42);
-        Color secondaryInk = _isDark
-            ? Color.FromArgb(225, 232, 240)
-            : Color.FromArgb(51, 65, 85);
-        Color thumbBg = _isDark
-            ? Color.FromArgb(75, 255, 255, 255)
-            : Color.FromArgb(95, 255, 255, 255);
-        Color btnFill = _isDark
-            ? Color.FromArgb(68, 255, 255, 255)
-            : Color.FromArgb(85, 255, 255, 255);
-        Color btnHoverFill = _isDark
-            ? Color.FromArgb(120, 255, 255, 255)
-            : Color.FromArgb(145, 255, 255, 255);
-        Color btnActiveFill = _isDark
-            ? Color.FromArgb(165, 255, 255, 255)
-            : Color.FromArgb(190, 255, 255, 255);
+            Rectangle wa = Screen.PrimaryScreen?.WorkingArea ?? Screen.FromPoint(Cursor.Position).WorkingArea;
+            int dstX = wa.Right - bmpWidth - (int)Math.Round(18 * scale);
+            int dstY = wa.Top + (int)Math.Round(210 * scale);
 
-        using var titleFont = new Font("Segoe UI", 9.0f, FontStyle.Bold, GraphicsUnit.Point);
-        using var artistFont = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point);
-        using var ctrlFont = new Font("Segoe UI Symbol", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
-        using var placeholderFont = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point);
-
-        using var bmp = new Bitmap(bmpWidth, bmpHeight, PixelFormat.Format32bppPArgb);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.CompositingMode = CompositingMode.SourceOver;
-            g.CompositingQuality = CompositingQuality.HighQuality;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            g.Clear(Color.Transparent);
-
-            _cardRect = new RectangleF(shadowPad, shadowPad, cardWidth, cardHeight);
-
-            using (var shPath = CreateRoundedPath(new RectangleF(_cardRect.X, _cardRect.Y + 3f * scale, _cardRect.Width, _cardRect.Height), radius))
-            using (var shBrush = new SolidBrush(Color.FromArgb(_isDark ? 48 : 26, 0, 0, 0)))
-                g.FillPath(shBrush, shPath);
-
-            using var cardPath = CreateRoundedPath(_cardRect, radius);
-
-            var prevClip = g.Clip;
-            g.SetClip(cardPath);
-            g.DrawImage(backdrop, 0, 0, bmpWidth, bmpHeight);
-
-            using (var tintBrush = new SolidBrush(glassTint))
-                g.FillPath(tintBrush, cardPath);
-
-            RectangleF topGlossRect = new(_cardRect.X, _cardRect.Y, _cardRect.Width, _cardRect.Height * 0.45f);
-            using (var glossBrush = new LinearGradientBrush(
-                topGlossRect, sheenTop, Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical))
-                g.FillRectangle(glossBrush, topGlossRect);
-
-            using (var rimPen = new Pen(rimHighlight, Math.Max(1f, 1.2f * scale)))
-                g.DrawLine(rimPen, _cardRect.X + radius * 0.6f, _cardRect.Y + 0.8f * scale, _cardRect.Right - radius * 0.6f, _cardRect.Y + 0.8f * scale);
-
-            g.Clip = prevClip;
-
-            using (var borderPen = new Pen(outerStroke, Math.Max(1f, 0.9f * scale)))
-                g.DrawPath(borderPen, cardPath);
-
-            int thumbSize = (int)Math.Round(50 * scale);
-            float thumbX = _cardRect.X + (int)Math.Round(13 * scale);
-            float thumbY = _cardRect.Y + (int)Math.Round(13 * scale);
-            float thumbRadius = 11f * scale;
-            RectangleF thumbRect = new(thumbX, thumbY, thumbSize, thumbSize);
-
-            using (var thumbPath = CreateRoundedPath(thumbRect, thumbRadius))
+            string backdropKey = $"{dstX},{dstY},{bmpWidth},{bmpHeight}";
+            if (forceBackdropCapture || _cachedBackdrop == null || _cachedBackdropKey != backdropKey)
             {
-                using (var tBgBrush = new SolidBrush(thumbBg))
-                    g.FillPath(tBgBrush, thumbPath);
+                var nextBackdrop = CaptureBlurredBackdrop(dstX, dstY, bmpWidth, bmpHeight);
+                try { _cachedBackdrop?.Dispose(); } catch { }
+                _cachedBackdrop = nextBackdrop;
+                _cachedBackdropKey = backdropKey;
+            }
 
-                if (_thumbBitmap != null)
+            Bitmap backdrop = _cachedBackdrop;
+
+            Color glassTint = _isDark
+                ? Color.FromArgb(56, 18, 22, 34)
+                : Color.FromArgb(64, 255, 255, 255);
+            Color sheenTop = _isDark
+                ? Color.FromArgb(42, 255, 255, 255)
+                : Color.FromArgb(115, 255, 255, 255);
+            Color rimHighlight = _isDark
+                ? Color.FromArgb(135, 255, 255, 255)
+                : Color.FromArgb(215, 255, 255, 255);
+            Color outerStroke = _isDark
+                ? Color.FromArgb(85, 255, 255, 255)
+                : Color.FromArgb(75, 15, 23, 42);
+            Color primaryInk = _isDark
+                ? Color.FromArgb(255, 255, 255)
+                : Color.FromArgb(15, 23, 42);
+            Color secondaryInk = _isDark
+                ? Color.FromArgb(225, 232, 240)
+                : Color.FromArgb(51, 65, 85);
+            Color thumbBg = _isDark
+                ? Color.FromArgb(75, 255, 255, 255)
+                : Color.FromArgb(95, 255, 255, 255);
+            Color btnFill = _isDark
+                ? Color.FromArgb(68, 255, 255, 255)
+                : Color.FromArgb(85, 255, 255, 255);
+            Color btnHoverFill = _isDark
+                ? Color.FromArgb(120, 255, 255, 255)
+                : Color.FromArgb(145, 255, 255, 255);
+            Color btnActiveFill = _isDark
+                ? Color.FromArgb(165, 255, 255, 255)
+                : Color.FromArgb(190, 255, 255, 255);
+
+            using var titleFont = new Font("Segoe UI", 9.0f, FontStyle.Bold, GraphicsUnit.Point);
+            using var artistFont = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point);
+            using var ctrlFont = new Font("Segoe UI Symbol", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
+            using var placeholderFont = new Font("Segoe UI", 8.0f, FontStyle.Bold, GraphicsUnit.Point);
+
+            using var bmp = new Bitmap(bmpWidth, bmpHeight, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingMode = CompositingMode.SourceOver;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                g.Clear(Color.Transparent);
+
+                _cardRect = new RectangleF(shadowPad, shadowPad, cardWidth, cardHeight);
+
+                using (var shPath = CreateRoundedPath(new RectangleF(_cardRect.X, _cardRect.Y + 3f * scale, _cardRect.Width, _cardRect.Height), radius))
+                using (var shBrush = new SolidBrush(Color.FromArgb(_isDark ? 48 : 26, 0, 0, 0)))
+                    g.FillPath(shBrush, shPath);
+
+                using var cardPath = CreateRoundedPath(_cardRect, radius);
+
+                var cardState = g.Save();
+                try
                 {
-                    var oldClip = g.Clip;
-                    g.SetClip(thumbPath);
+                    g.SetClip(cardPath);
+                    if (backdrop is { Width: > 0, Height: > 0 })
+                        g.DrawImage(backdrop, 0, 0, bmpWidth, bmpHeight);
 
-                    float imgW = _thumbBitmap.Width;
-                    float imgH = _thumbBitmap.Height;
-                    float ratio = Math.Max(thumbRect.Width / imgW, thumbRect.Height / imgH);
-                    float drawW = imgW * ratio;
-                    float drawH = imgH * ratio;
-                    float drawX = thumbRect.X + (thumbRect.Width - drawW) / 2f;
-                    float drawY = thumbRect.Y + (thumbRect.Height - drawH) / 2f;
-                    g.DrawImage(_thumbBitmap, drawX, drawY, drawW, drawH);
+                    using (var tintBrush = new SolidBrush(glassTint))
+                        g.FillPath(tintBrush, cardPath);
 
-                    g.Clip = oldClip;
+                    float glossH = Math.Max(1f, _cardRect.Height * 0.45f);
+                    RectangleF topGlossRect = new(_cardRect.X, _cardRect.Y, _cardRect.Width, glossH);
+                    using (var glossBrush = new LinearGradientBrush(
+                        topGlossRect, sheenTop, Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical))
+                        g.FillRectangle(glossBrush, topGlossRect);
+
+                    using (var rimPen = new Pen(rimHighlight, Math.Max(1f, 1.2f * scale)))
+                        g.DrawLine(rimPen, _cardRect.X + radius * 0.6f, _cardRect.Y + 0.8f * scale, _cardRect.Right - radius * 0.6f, _cardRect.Y + 0.8f * scale);
+                }
+                finally
+                {
+                    g.Restore(cardState);
+                }
+
+                using (var borderPen = new Pen(outerStroke, Math.Max(1f, 0.9f * scale)))
+                    g.DrawPath(borderPen, cardPath);
+
+                int thumbSize = Math.Max(16, (int)Math.Round(50 * scale));
+                float thumbX = _cardRect.X + (int)Math.Round(13 * scale);
+                float thumbY = _cardRect.Y + (int)Math.Round(13 * scale);
+                float thumbRadius = 11f * scale;
+                RectangleF thumbRect = new(thumbX, thumbY, thumbSize, thumbSize);
+
+                using (var thumbPath = CreateRoundedPath(thumbRect, thumbRadius))
+                {
+                    using (var tBgBrush = new SolidBrush(thumbBg))
+                        g.FillPath(tBgBrush, thumbPath);
+
+                    if (_thumbBitmap is { Width: > 0, Height: > 0 })
+                    {
+                        var thumbState = g.Save();
+                        try
+                        {
+                            g.SetClip(thumbPath);
+
+                            float imgW = _thumbBitmap.Width;
+                            float imgH = _thumbBitmap.Height;
+                            float ratio = Math.Max(thumbRect.Width / imgW, thumbRect.Height / imgH);
+                            float drawW = imgW * ratio;
+                            float drawH = imgH * ratio;
+                            float drawX = thumbRect.X + (thumbRect.Width - drawW) / 2f;
+                            float drawY = thumbRect.Y + (thumbRect.Height - drawH) / 2f;
+                            g.DrawImage(_thumbBitmap, drawX, drawY, drawW, drawH);
+                        }
+                        finally
+                        {
+                            g.Restore(thumbState);
+                        }
+                    }
+                    else
+                    {
+                        using var noteBrush = new SolidBrush(primaryInk);
+                        string mark = _isPlaying ? "♪" : "—";
+                        Size markSz = TextRenderer.MeasureText(g, mark, placeholderFont, Size.Empty, TextFormatFlags.NoPadding);
+                        g.DrawString(mark, placeholderFont, noteBrush,
+                            thumbRect.X + (thumbRect.Width - markSz.Width) / 2f,
+                            thumbRect.Y + (thumbRect.Height - markSz.Height) / 2f);
+                    }
+
+                    using var tBorderPen = new Pen(rimHighlight, Math.Max(0.8f, 0.8f * scale));
+                    g.DrawPath(tBorderPen, thumbPath);
+                }
+
+                float textLeft = thumbRect.Right + (int)Math.Round(11 * scale);
+                float textWidth = Math.Max(20f, _cardRect.Right - (int)Math.Round(13 * scale) - textLeft);
+                int titleBoxH = Math.Max(12, (int)Math.Round(20 * scale));
+                int artistBoxH = Math.Max(12, (int)Math.Round(17 * scale));
+                float titleTop = thumbRect.Y + (int)Math.Round(6 * scale);
+                float artistTop = titleTop + titleBoxH + (int)Math.Round(2 * scale);
+
+                int textBoxW = Math.Max(20, (int)Math.Floor(textWidth));
+                RecalculateMarquee(g, titleFont, textBoxW, _titleText,
+                    ref _titleTextWidthPx, ref _titleMaxScrollPx, ref _titlePhase, ref _titleElapsedMs, ref _titleOffsetPx);
+                RecalculateMarquee(g, artistFont, textBoxW, _artistText,
+                    ref _artistTextWidthPx, ref _artistMaxScrollPx, ref _artistPhase, ref _artistElapsedMs, ref _artistOffsetPx);
+
+                DrawMarqueeLine(g, new RectangleF(textLeft, titleTop, textWidth, titleBoxH),
+                    _titleText, titleFont, primaryInk, _titleOffsetPx, _titleTextWidthPx, _titleMaxScrollPx);
+                DrawMarqueeLine(g, new RectangleF(textLeft, artistTop, textWidth, artistBoxH),
+                    _artistText, artistFont, secondaryInk, _artistOffsetPx, _artistTextWidthPx, _artistMaxScrollPx);
+
+                if (_controlsVisible)
+                {
+                    int btnH = Math.Max(14, (int)Math.Round(22 * scale));
+                    float btnY = thumbRect.Bottom + (int)Math.Round(8 * scale);
+                    float rowLeft = _cardRect.X + (int)Math.Round(13 * scale);
+                    float rowWidth = Math.Max(60f, _cardRect.Width - (int)Math.Round(26 * scale));
+                    int gap = (int)Math.Round(6 * scale);
+
+                    float playW = Math.Max(44f * scale, rowWidth * 0.28f);
+                    float sideW = Math.Max(16f, (rowWidth - playW - gap * 2f) / 2f);
+
+                    _btnPrevRect = new RectangleF(rowLeft, btnY, sideW, btnH);
+                    _btnPlayPauseRect = new RectangleF(_btnPrevRect.Right + gap, btnY, playW, btnH);
+                    _btnNextRect = new RectangleF(_btnPlayPauseRect.Right + gap, btnY, sideW, btnH);
+
+                    DrawMediaButton(g, _btnPrevRect, "⏮", MediaButtonId.Prev, ctrlFont, primaryInk,
+                        btnFill, btnHoverFill, btnActiveFill, rimHighlight, scale);
+                    DrawMediaButton(g, _btnPlayPauseRect, _isPlaying ? "⏸" : "▶", MediaButtonId.PlayPause, ctrlFont,
+                        primaryInk, btnFill, btnHoverFill, btnActiveFill, rimHighlight, scale);
+                    DrawMediaButton(g, _btnNextRect, "⏭", MediaButtonId.Next, ctrlFont, primaryInk,
+                        btnFill, btnHoverFill, btnActiveFill, rimHighlight, scale);
                 }
                 else
                 {
-                    using var noteBrush = new SolidBrush(primaryInk);
-                    string mark = _isPlaying ? "♪" : "—";
-                    Size markSz = TextRenderer.MeasureText(g, mark, placeholderFont, Size.Empty, TextFormatFlags.NoPadding);
-                    g.DrawString(mark, placeholderFont, noteBrush,
-                        thumbRect.X + (thumbRect.Width - markSz.Width) / 2f,
-                        thumbRect.Y + (thumbRect.Height - markSz.Height) / 2f);
+                    _btnPrevRect = RectangleF.Empty;
+                    _btnPlayPauseRect = RectangleF.Empty;
+                    _btnNextRect = RectangleF.Empty;
                 }
-
-                using var tBorderPen = new Pen(rimHighlight, Math.Max(0.8f, 0.8f * scale));
-                g.DrawPath(tBorderPen, thumbPath);
             }
 
-            float textLeft = thumbRect.Right + (int)Math.Round(11 * scale);
-            float textWidth = _cardRect.Right - (int)Math.Round(13 * scale) - textLeft;
-            int titleBoxH = (int)Math.Round(20 * scale);
-            int artistBoxH = (int)Math.Round(17 * scale);
-            float titleTop = thumbRect.Y + (int)Math.Round(6 * scale);
-            float artistTop = titleTop + titleBoxH + (int)Math.Round(2 * scale);
+            screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return;
+            memDc = CreateCompatibleDC(screenDc);
+            if (memDc == IntPtr.Zero) return;
 
-            int textBoxW = Math.Max(20, (int)Math.Floor(textWidth));
-            RecalculateMarquee(g, titleFont, textBoxW, _titleText,
-                ref _titleTextWidthPx, ref _titleMaxScrollPx, ref _titlePhase, ref _titleElapsedMs, ref _titleOffsetPx);
-            RecalculateMarquee(g, artistFont, textBoxW, _artistText,
-                ref _artistTextWidthPx, ref _artistMaxScrollPx, ref _artistPhase, ref _artistElapsedMs, ref _artistOffsetPx);
-
-            DrawMarqueeLine(g, new RectangleF(textLeft, titleTop, textWidth, titleBoxH),
-                _titleText, titleFont, primaryInk, _titleOffsetPx, _titleTextWidthPx, _titleMaxScrollPx);
-            DrawMarqueeLine(g, new RectangleF(textLeft, artistTop, textWidth, artistBoxH),
-                _artistText, artistFont, secondaryInk, _artistOffsetPx, _artistTextWidthPx, _artistMaxScrollPx);
-
-            if (_controlsVisible)
-            {
-                int btnH = (int)Math.Round(22 * scale);
-                float btnY = thumbRect.Bottom + (int)Math.Round(8 * scale);
-                float rowLeft = _cardRect.X + (int)Math.Round(13 * scale);
-                float rowWidth = _cardRect.Width - (int)Math.Round(26 * scale);
-                int gap = (int)Math.Round(6 * scale);
-
-                float playW = Math.Max(44f * scale, rowWidth * 0.28f);
-                float sideW = (rowWidth - playW - gap * 2f) / 2f;
-
-                _btnPrevRect = new RectangleF(rowLeft, btnY, sideW, btnH);
-                _btnPlayPauseRect = new RectangleF(_btnPrevRect.Right + gap, btnY, playW, btnH);
-                _btnNextRect = new RectangleF(_btnPlayPauseRect.Right + gap, btnY, sideW, btnH);
-
-                DrawMediaButton(g, _btnPrevRect, "⏮", MediaButtonId.Prev, ctrlFont, primaryInk,
-                    btnFill, btnHoverFill, btnActiveFill, rimHighlight, scale);
-                DrawMediaButton(g, _btnPlayPauseRect, _isPlaying ? "⏸" : "▶", MediaButtonId.PlayPause, ctrlFont,
-                    primaryInk, btnFill, btnHoverFill, btnActiveFill, rimHighlight, scale);
-                DrawMediaButton(g, _btnNextRect, "⏭", MediaButtonId.Next, ctrlFont, primaryInk,
-                    btnFill, btnHoverFill, btnActiveFill, rimHighlight, scale);
-            }
-            else
-            {
-                _btnPrevRect = RectangleF.Empty;
-                _btnPlayPauseRect = RectangleF.Empty;
-                _btnNextRect = RectangleF.Empty;
-            }
-        }
-
-        IntPtr screenDc = GetDC(IntPtr.Zero);
-        IntPtr memDc = CreateCompatibleDC(screenDc);
-        IntPtr hBitmap = IntPtr.Zero;
-        IntPtr oldBitmap = IntPtr.Zero;
-        try
-        {
             hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+            if (hBitmap == IntPtr.Zero) return;
             oldBitmap = SelectObject(memDc, hBitmap);
 
             SizeNative size = new() { Cx = bmpWidth, Cy = bmpHeight };
@@ -1327,12 +1437,13 @@ public sealed class FormMediaHud : Form
 
             UpdateLayeredWindow(Handle, screenDc, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, UlwAlpha);
         }
+        catch { }
         finally
         {
-            if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
-            if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
-            DeleteDC(memDc);
-            ReleaseDC(IntPtr.Zero, screenDc);
+            if (memDc != IntPtr.Zero && oldBitmap != IntPtr.Zero) try { SelectObject(memDc, oldBitmap); } catch { }
+            if (hBitmap != IntPtr.Zero) try { DeleteObject(hBitmap); } catch { }
+            if (memDc != IntPtr.Zero) try { DeleteDC(memDc); } catch { }
+            if (screenDc != IntPtr.Zero) try { ReleaseDC(IntPtr.Zero, screenDc); } catch { }
         }
     }
 
@@ -1340,22 +1451,26 @@ public sealed class FormMediaHud : Form
         Graphics g, RectangleF box, string text, Font font, Color color,
         float offsetPx, int textWidthPx, int maxScrollPx)
     {
-        if (string.IsNullOrEmpty(text)) return;
+        if (string.IsNullOrEmpty(text) || box.Width <= 1f || box.Height <= 1f) return;
 
-        var oldClip = g.Clip;
-        using var clipPath = new GraphicsPath();
-        clipPath.AddRectangle(box);
-        g.SetClip(clipPath);
+        var state = g.Save();
+        try
+        {
+            g.SetClip(box);
 
-        int x = (int)Math.Round(box.X - offsetPx);
-        int w = Math.Max((int)Math.Ceiling(box.Width), textWidthPx) + maxScrollPx + 16;
-        var drawRect = new Rectangle(x, (int)Math.Floor(box.Y), w, Math.Max(1, (int)Math.Ceiling(box.Height)));
+            int x = (int)Math.Round(box.X - offsetPx);
+            int w = Math.Max(1, Math.Max((int)Math.Ceiling(box.Width), textWidthPx) + Math.Max(0, maxScrollPx) + 16);
+            var drawRect = new Rectangle(x, (int)Math.Floor(box.Y), w, Math.Max(1, (int)Math.Ceiling(box.Height)));
 
-        TextRenderer.DrawText(
-            g, text, font, drawRect, color,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-
-        g.Clip = oldClip;
+            TextRenderer.DrawText(
+                g, text, font, drawRect, color,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        }
+        catch { }
+        finally
+        {
+            try { g.Restore(state); } catch { }
+        }
     }
 
     private void DrawMediaButton(
@@ -1363,48 +1478,69 @@ public sealed class FormMediaHud : Form
         Font font, Color inkColor, Color normalFill, Color hoverFill, Color activeFill,
         Color rimColor, float scale)
     {
-        bool isPressed = _pressedButton == id;
-        bool isHovered = _hoveredButton == id;
+        try
+        {
+            if (rect.Width <= 1f || rect.Height <= 1f) return;
 
-        Color fill = isPressed ? activeFill : (isHovered ? hoverFill : normalFill);
-        Color border = (isPressed || isHovered) ? inkColor : rimColor;
+            bool isPressed = _pressedButton == id;
+            bool isHovered = _hoveredButton == id;
 
-        float r = 8f * scale;
-        using var path = CreateRoundedPath(rect, r);
-        using (var bgBrush = new SolidBrush(fill))
-            g.FillPath(bgBrush, path);
-        using (var pen = new Pen(border, Math.Max(0.8f, 0.85f * scale)))
-            g.DrawPath(pen, path);
+            Color fill = isPressed ? activeFill : (isHovered ? hoverFill : normalFill);
+            Color border = (isPressed || isHovered) ? inkColor : rimColor;
 
-        Size sz = TextRenderer.MeasureText(g, glyph, font, Size.Empty, TextFormatFlags.NoPadding);
-        using var textBrush = new SolidBrush(inkColor);
-        g.DrawString(glyph, font, textBrush,
-            rect.X + (rect.Width - sz.Width) / 2f,
-            rect.Y + (rect.Height - sz.Height) / 2f);
+            float r = 8f * scale;
+            using var path = CreateRoundedPath(rect, r);
+            using (var bgBrush = new SolidBrush(fill))
+                g.FillPath(bgBrush, path);
+            using (var pen = new Pen(border, Math.Max(0.8f, 0.85f * scale)))
+                g.DrawPath(pen, path);
+
+            Size sz = TextRenderer.MeasureText(g, glyph, font, Size.Empty, TextFormatFlags.NoPadding);
+            using var textBrush = new SolidBrush(inkColor);
+            g.DrawString(glyph, font, textBrush,
+                rect.X + (rect.Width - sz.Width) / 2f,
+                rect.Y + (rect.Height - sz.Height) / 2f);
+        }
+        catch { }
     }
 
     private static GraphicsPath CreateRoundedPath(RectangleF rect, float radius)
     {
-        float d = Math.Max(2f, Math.Min(radius * 2f, Math.Min(rect.Width, rect.Height)));
+        float w = Math.Max(2f, rect.Width);
+        float h = Math.Max(2f, rect.Height);
+        RectangleF safeRect = new(rect.X, rect.Y, w, h);
+        float d = Math.Max(2f, Math.Min(radius * 2f, Math.Min(w, h)));
         GraphicsPath path = new();
-        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
-        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
-        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        path.AddArc(safeRect.X, safeRect.Y, d, d, 180, 90);
+        path.AddArc(safeRect.Right - d, safeRect.Y, d, d, 270, 90);
+        path.AddArc(safeRect.Right - d, safeRect.Bottom - d, d, d, 0, 90);
+        path.AddArc(safeRect.X, safeRect.Bottom - d, d, d, 90, 90);
         path.CloseFigure();
         return path;
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
-        _pollTimer.Stop();
-        _pollTimer.Dispose();
-        _marqueeTimer.Stop();
-        _marqueeTimer.Dispose();
-        _hoverRevealTimer.Stop();
-        _hoverRevealTimer.Dispose();
-        _thumbBitmap?.Dispose();
-        _cachedBackdrop?.Dispose();
-        base.OnFormClosed(e);
+        try
+        {
+            _pollTimer.Stop();
+            _pollTimer.Dispose();
+        }
+        catch { }
+        try
+        {
+            _marqueeTimer.Stop();
+            _marqueeTimer.Dispose();
+        }
+        catch { }
+        try
+        {
+            _hoverRevealTimer.Stop();
+            _hoverRevealTimer.Dispose();
+        }
+        catch { }
+        try { _thumbBitmap?.Dispose(); } catch { }
+        try { _cachedBackdrop?.Dispose(); } catch { }
+        try { base.OnFormClosed(e); } catch { }
     }
 }

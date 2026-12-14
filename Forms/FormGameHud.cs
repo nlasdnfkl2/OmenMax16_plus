@@ -1,12 +1,10 @@
 ﻿#nullable enable
 using System;
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Windows.Forms;
 
 namespace OmenMax16.Forms;
@@ -27,8 +25,9 @@ public sealed class FormGameHud : Form
     private readonly FormMain _owner;
     private readonly System.Windows.Forms.Timer _refreshTimer;
     private bool _isDark;
-    private bool _isGameActive;
     private HudSnapshot? _snapshot;
+    private Bitmap? _cachedBackdrop;
+    private string _cachedBackdropKey = "";
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PointNative { public int X; public int Y; }
@@ -37,9 +36,6 @@ public sealed class FormGameHud : Form
     private struct SizeNative { public int Cx; public int Cy; }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct RectNative { public int Left; public int Top; public int Right; public int Bottom; }
-
-    [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct BlendFunction
     {
         public byte BlendOp;
@@ -76,21 +72,6 @@ public sealed class FormGameHud : Form
         IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight,
         IntPtr hdcSrc, int nXSrc, int nYSrc, int dwRop);
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowRect(IntPtr hWnd, out RectNative lpRect);
-
     protected override bool ShowWithoutActivation => true;
 
     protected override CreateParams CreateParams
@@ -114,84 +95,31 @@ public sealed class FormGameHud : Form
         StartPosition = FormStartPosition.Manual;
 
         _refreshTimer = new System.Windows.Forms.Timer { Interval = 1000 };
-        _refreshTimer.Tick += (_, _) => RefreshContent();
+        _refreshTimer.Tick += (_, _) =>
+        {
+            if (Visible) RefreshContent(forceBackdropCapture: false);
+        };
         _refreshTimer.Start();
-
-        RefreshContent();
     }
 
     public void SetDarkTheme(bool isDark)
     {
         if (_isDark == isDark) return;
         _isDark = isDark;
-        if (IsHandleCreated && Visible && _isGameActive) RenderHud();
+        if (IsHandleCreated && Visible) RenderHud(forceBackdropCapture: false);
     }
 
-    protected override void OnShown(EventArgs e)
+    protected override void OnVisibleChanged(EventArgs e)
     {
-        base.OnShown(e);
-        RefreshContent();
-    }
-
-    private static bool IsGameWindowActive()
-    {
-        IntPtr hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd))
-            return false;
-
-        uint currentPid = (uint)Environment.ProcessId;
-        GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0 || pid == currentPid)
-            return false;
-
-        var clsSb = new StringBuilder(128);
-        GetClassName(hwnd, clsSb, clsSb.Capacity);
-        string cls = clsSb.ToString();
-        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "ApplicationManager_WindowsShellContainerWindow")
-            return false;
-
-        string procName = "";
-        try { procName = Process.GetProcessById((int)pid).ProcessName.ToLowerInvariant(); }
-        catch { return false; }
-
-        if (procName is "explorer" or "dwm" or "searchhost" or "startmenuexperiencehost" or
-            "textinputhost" or "applicationframehost" or "shellexperiencehost" or
-            "chrome" or "msedge" or "whale" or "firefox" or "brave" or "opera" or
-            "code" or "devenv" or "windowsterminal" or "cmd" or "powershell" or "pwsh" or
-            "discord" or "slack" or "kakaotalk" or "spotify" or "steam" or "steamwebhelper" or
-            "epicgameslauncher" or "riotclientservices" or "taskmgr" or "notepad")
-        {
-            return false;
-        }
-
-        if (!GetWindowRect(hwnd, out RectNative rect))
-            return false;
-
-        int w = rect.Right - rect.Left;
-        int h = rect.Bottom - rect.Top;
-        if (w < 640 || h < 480)
-            return false;
-
-        Screen scr = Screen.FromHandle(hwnd);
-        Rectangle bounds = scr.Bounds;
-
-        bool coversScreen =
-            Math.Abs(rect.Left - bounds.Left) <= 4 &&
-            Math.Abs(rect.Top - bounds.Top) <= 4 &&
-            Math.Abs(rect.Right - bounds.Right) <= 4 &&
-            Math.Abs(rect.Bottom - bounds.Bottom) <= 4;
-
-        bool largeGameWindow = w >= (int)(bounds.Width * 0.75) && h >= (int)(bounds.Height * 0.75);
-        return coversScreen || largeGameWindow;
-    }
-
-    private void HideHudOverlay()
-    {
-        if (IsHandleCreated)
-            SetWindowAlpha(0);
-
+        base.OnVisibleChanged(e);
         if (Visible)
-            Hide();
+        {
+            RefreshContent(forceBackdropCapture: true);
+        }
+        else if (IsHandleCreated)
+        {
+            SetWindowAlpha(0);
+        }
     }
 
     private void SetWindowAlpha(byte alpha)
@@ -227,24 +155,15 @@ public sealed class FormGameHud : Form
         }
     }
 
-    private void RefreshContent()
+    public void RefreshContent(bool forceBackdropCapture = false)
     {
         if (IsDisposed) return;
         try
         {
-            bool gameActive = IsGameWindowActive();
-            if (!gameActive)
-            {
-                _isGameActive = false;
-                HideHudOverlay();
-                return;
-            }
-
-            _isGameActive = true;
             _snapshot = _owner.GetHudSnapshot();
             if (!IsHandleCreated) CreateHandle();
-            if (!Visible) Show();
-            RenderHud();
+            if (!Visible) return;
+            RenderHud(forceBackdropCapture);
         }
         catch { }
     }
@@ -289,31 +208,54 @@ public sealed class FormGameHud : Form
         return blurred;
     }
 
-    private void RenderHud()
+    private void RenderHud(bool forceBackdropCapture)
     {
-        if (IsDisposed || !IsHandleCreated || !_isGameActive) return;
+        if (IsDisposed || !IsHandleCreated) return;
 
         float scale = Math.Max(1f, (DeviceDpi > 0 ? DeviceDpi : 96) / 96f);
         HudSnapshot s = _snapshot ?? _owner.GetHudSnapshot();
 
+        using var labelFont = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
+        using var tempFont = new Font("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Point);
+        using var detailFont = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
+        using var metaFont = new Font("Cascadia Mono", 7.8f, FontStyle.Bold, GraphicsUnit.Point);
+
         int shadowPad = (int)Math.Round(8 * scale);
         int cardWidth = (int)Math.Round(276 * scale);
-        int cardHeight = (int)Math.Round(152 * scale);
+        int padX = (int)Math.Round(14 * scale);
+        float radius = 18f * scale;
+
+        float rowBlockHeight = Math.Max(labelFont.Height, tempFont.Height) + 1f + detailFont.Height;
+        float relHeaderTop = 10 * scale;
+        float relRow1Y = relHeaderTop + labelFont.Height + 8 * scale;
+        float relRow2Y = relRow1Y + rowBlockHeight + 7 * scale;
+        float relLineY = relRow2Y + rowBlockHeight + 7 * scale;
+        float relFootY = relLineY + 6 * scale;
+        int cardHeight = Math.Max(
+            (int)Math.Round(136 * scale),
+            (int)Math.Ceiling(relFootY + metaFont.Height + 10 * scale));
+
         int bmpWidth = cardWidth + shadowPad * 2;
         int bmpHeight = cardHeight + shadowPad * 2;
-        float radius = 18f * scale;
-        int padX = (int)Math.Round(14 * scale);
 
         Rectangle wa = Screen.PrimaryScreen?.WorkingArea ?? Screen.FromPoint(Cursor.Position).WorkingArea;
         int dstX = wa.Right - bmpWidth - (int)Math.Round(18 * scale);
         int dstY = wa.Top + (int)Math.Round(48 * scale);
 
-        SetWindowAlpha(0);
-        using Bitmap backdrop = CaptureBlurredBackdrop(dstX, dstY, bmpWidth, bmpHeight);
+        string backdropKey = $"{dstX},{dstY},{bmpWidth},{bmpHeight}";
+        if (forceBackdropCapture || _cachedBackdrop == null || _cachedBackdropKey != backdropKey)
+        {
+            var nextBackdrop = CaptureBlurredBackdrop(dstX, dstY, bmpWidth, bmpHeight);
+            _cachedBackdrop?.Dispose();
+            _cachedBackdrop = nextBackdrop;
+            _cachedBackdropKey = backdropKey;
+        }
+
+        Bitmap backdrop = _cachedBackdrop;
 
         Color glassTint = _isDark
-            ? Color.FromArgb(56, 18, 22, 34)
-            : Color.FromArgb(64, 255, 255, 255);
+            ? Color.FromArgb(145, 18, 22, 34)
+            : Color.FromArgb(165, 255, 255, 255);
         Color sheenTop = _isDark
             ? Color.FromArgb(42, 255, 255, 255)
             : Color.FromArgb(115, 255, 255, 255);
@@ -335,11 +277,6 @@ public sealed class FormGameHud : Form
         Color pillFill = _isDark
             ? Color.FromArgb(70, 255, 255, 255)
             : Color.FromArgb(85, 255, 255, 255);
-
-        using var labelFont = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
-        using var tempFont = new Font("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Point);
-        using var detailFont = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
-        using var metaFont = new Font("Cascadia Mono", 7.8f, FontStyle.Bold, GraphicsUnit.Point);
 
         using var bmp = new Bitmap(bmpWidth, bmpHeight, PixelFormat.Format32bppPArgb);
         using (var g = Graphics.FromImage(bmp))
@@ -379,7 +316,7 @@ public sealed class FormGameHud : Form
             using (var borderPen = new Pen(outerStroke, Math.Max(1f, 0.9f * scale)))
                 g.DrawPath(borderPen, cardPath);
 
-            int headerTop = (int)Math.Round(card.Y + 10 * scale);
+            float headerTop = card.Y + relHeaderTop;
             using var primaryBrush = new SolidBrush(primaryInk);
             using var secondaryBrush = new SolidBrush(secondaryInk);
 
@@ -399,13 +336,13 @@ public sealed class FormGameHud : Form
                 badgeRect.X + (badgeRect.Width - tagSz.Width) / 2f,
                 badgeRect.Y + (badgeRect.Height - tagSz.Height) / 2f);
 
-            float row1Y = headerTop + labelFont.Height + (int)Math.Round(8 * scale);
+            float row1Y = card.Y + relRow1Y;
             string cpuDetail = $"{s.CpuUsage:0}% · {s.CpuClockGhz:0.0}GHz · {s.CpuPower:0}W";
             DrawRow(g, card.X + padX, row1Y, card.Width - padX * 2,
                 "CPU", $"{s.CpuTemp:0}°C", cpuDetail,
                 labelFont, tempFont, detailFont, primaryBrush, secondaryBrush);
 
-            float row2Y = row1Y + Math.Max(labelFont.Height, tempFont.Height) + detailFont.Height + (int)Math.Round(7 * scale);
+            float row2Y = card.Y + relRow2Y;
             string gpuTempText = !s.GpuPresent ? "N/A" : (s.GpuActive ? $"{s.GpuTemp:0}°C" : "OFF");
             string gpuDetail = !s.GpuPresent
                 ? "외장 GPU 없음"
@@ -416,14 +353,15 @@ public sealed class FormGameHud : Form
                 "GPU", gpuTempText, gpuDetail,
                 labelFont, tempFont, detailFont, primaryBrush, secondaryBrush);
 
-            float lineY = row2Y + Math.Max(labelFont.Height, tempFont.Height) + detailFont.Height + (int)Math.Round(7 * scale);
+            float lineY = card.Y + relLineY;
             using var divPen = new Pen(dividerColor, Math.Max(1f, scale));
             g.DrawLine(divPen, card.X + padX, lineY, card.Right - padX, lineY);
 
-            float footY = lineY + (int)Math.Round(6 * scale);
-            string fpsOrHz = s.CurrentFps.HasValue ? $"{s.CurrentFps.Value:0}FPS" : $"{s.RefreshRateHz}Hz";
+            float footY = card.Y + relFootY;
+            bool hasValidFps = s.CurrentFps.HasValue && float.IsFinite(s.CurrentFps.Value) && s.CurrentFps.Value is > 0f and < 1000f;
+            string fpsSuffix = hasValidFps ? $" · {s.CurrentFps!.Value:0} FPS" : "";
             string sign = s.BatteryCharging && s.BatteryWatts > 0 ? "+" : "";
-            string footerText = $"FAN {s.FanCpuPercent ?? 0}/{s.FanGpuPercent ?? 0}% · BAT {s.BatteryPercent}%({sign}{s.BatteryWatts:0}W) · {fpsOrHz}";
+            string footerText = $"FAN {s.FanCpuPercent ?? 0}/{s.FanGpuPercent ?? 0}% · BAT {s.BatteryPercent}%({sign}{s.BatteryWatts:0}W){fpsSuffix}";
             g.DrawString(footerText, metaFont, primaryBrush, card.X + padX, footY);
         }
 
@@ -489,6 +427,7 @@ public sealed class FormGameHud : Form
     {
         _refreshTimer.Stop();
         _refreshTimer.Dispose();
+        _cachedBackdrop?.Dispose();
         base.OnFormClosed(e);
     }
 }
