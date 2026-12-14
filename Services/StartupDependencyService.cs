@@ -3,10 +3,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
+using System.ServiceProcess;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 
 namespace OmenMax16.Services;
@@ -15,14 +18,30 @@ public sealed record DependencyCheckResult(
     bool WebView2Ready,
     bool WebAssetsReady,
     bool PlatformRuntimeReady,
+    bool PawnIoReady,
+    bool PresentMonReady,
     IReadOnlyList<string> MissingItems)
 {
-    public bool AllReady => WebView2Ready && WebAssetsReady && PlatformRuntimeReady;
+    public bool AllReady =>
+        WebView2Ready &&
+        WebAssetsReady &&
+        PlatformRuntimeReady &&
+        PawnIoReady &&
+        PresentMonReady;
 }
 
 public sealed class StartupDependencyService
 {
-    private const string WebView2EvergreenInstallerUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+    private const string WebView2EvergreenInstallerUrl =
+        "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
+
+    // 필요 시 실제 배포 릴리스 URL로 교체하세요.
+    private const string PawnIoInstallerUrl =
+        "https://github.com/namazso/PawnIO/releases/latest/download/PawnIO_setup.exe";
+
+    // 직접 .exe 또는 .zip 배포 URL을 지정할 수 있습니다.
+    private const string PresentMonDownloadUrl =
+        "https://github.com/GameTechDev/PresentMon/releases/latest/download/PresentMon.zip";
 
     private static readonly IReadOnlyDictionary<string, string> WebAssetUrls =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -45,6 +64,9 @@ public sealed class StartupDependencyService
     private string[] RequiredPlatformFiles => _isAmd
         ? ["ryzenadj.exe", "libryzenadj.dll", "inpoutx64.dll", "OmenMax16AmdBridge.dll"]
         : ["WinRing0x64.dll", "WinRing0x64.sys"];
+
+    public static string GetPresentMonExePath(string baseDir) =>
+        Path.Combine(baseDir, "Tools", "PresentMon", "PresentMon.exe");
 
     public async Task<DependencyCheckResult> CheckAsync(string baseDir, CancellationToken ct)
     {
@@ -97,7 +119,24 @@ public sealed class StartupDependencyService
             }
         }
 
-        return new DependencyCheckResult(webView2Ready, webAssetsReady, runtimeReady, missing);
+        // 4. PawnIO 확인
+        bool pawnIoReady = IsPawnIoInstalled();
+        if (!pawnIoReady)
+            missing.Add("PawnIO");
+
+        // 5. PresentMon 확인
+        bool presentMonReady = IsNonEmptyFile(GetPresentMonExePath(baseDir))
+            || IsNonEmptyFile(Path.Combine(baseDir, "PresentMon.exe"));
+        if (!presentMonReady)
+            missing.Add("PresentMon");
+
+        return new DependencyCheckResult(
+            webView2Ready,
+            webAssetsReady,
+            runtimeReady,
+            pawnIoReady,
+            presentMonReady,
+            missing);
     }
 
     public async Task<DependencyCheckResult> EnsureAllReadyAsync(
@@ -111,15 +150,15 @@ public sealed class StartupDependencyService
         {
             void Notify(string message) => reportStatus?.Invoke(message);
 
-            Notify("필수 항목(WebView2·웹 리소스·런타임)을 확인하는 중입니다...");
+            Notify("필수 구성요소(WebView2·웹 리소스·런타임·PawnIO·PresentMon)를 확인하는 중입니다...");
             var initial = await CheckAsync(baseDir, ct);
             if (initial.AllReady)
             {
-                Notify("모든 필수 항목이 이미 준비되었습니다. 앱을 시작합니다.");
+                Notify("모든 필수 항목이 준비되었습니다. 앱을 시작합니다.");
                 return initial;
             }
 
-            Notify($"누락 항목 확인됨: {string.Join(", ", initial.MissingItems)} — 자동 설치/준비를 시작합니다.");
+            Notify($"누락 항목 확인: {string.Join(", ", initial.MissingItems)} — 자동으로 준비를 진행합니다.");
 
             if (!initial.WebAssetsReady)
                 await EnsureWebAssetsAsync(Path.Combine(baseDir, "Assets", "web"), Notify, ct);
@@ -127,19 +166,25 @@ public sealed class StartupDependencyService
             if (!initial.PlatformRuntimeReady && !string.IsNullOrWhiteSpace(stagingDir))
                 EnsurePlatformRuntimeFiles(baseDir, stagingDir, Notify);
 
+            if (!initial.PawnIoReady)
+                await EnsurePawnIoInstalledAsync(stagingDir, Notify, ct);
+
+            if (!initial.PresentMonReady)
+                await EnsurePresentMonAsync(baseDir, stagingDir, Notify, ct);
+
             if (!initial.WebView2Ready)
                 await InstallWebView2RuntimeAsync(Notify, ct);
 
-            Notify("설치 및 반입 결과를 재확인하는 중입니다...");
+            Notify("설치 및 준비 결과를 다시 확인하는 중입니다...");
             var verified = await CheckAsync(baseDir, ct);
 
             if (verified.AllReady)
             {
-                Notify("모든 항목 확인 및 준비 완료 — 앱 구동을 시작합니다.");
+                Notify("모든 필수 항목 준비 완료 — 앱 구동을 시작합니다.");
             }
             else
             {
-                Notify($"일부 항목 미확인({string.Join(", ", verified.MissingItems)}) — 현재 상태로 앱 구동을 이어갑니다.");
+                Notify($"일부 항목 미확인({string.Join(", ", verified.MissingItems)}) — 현재 상태로 앱을 이어갑니다.");
             }
 
             return verified;
@@ -147,6 +192,219 @@ public sealed class StartupDependencyService
         finally
         {
             _gate.Release();
+        }
+    }
+
+    public static bool IsPawnIoInstalled()
+    {
+        try
+        {
+            using var sc = new ServiceController("PawnIO");
+            _ = sc.Status;
+            return true;
+        }
+        catch
+        {
+            // 서비스 미등록 시 레지스트리 및 파일 확인으로 진행
+        }
+
+        string[] uninstallRoots =
+        [
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+        ];
+
+        foreach (string root in uninstallRoots)
+        {
+            try
+            {
+                using RegistryKey? baseKey = Registry.LocalMachine.OpenSubKey(root);
+                if (baseKey == null) continue;
+
+                foreach (string subKeyName in baseKey.GetSubKeyNames())
+                {
+                    using RegistryKey? subKey = baseKey.OpenSubKey(subKeyName);
+                    string? displayName = subKey?.GetValue("DisplayName") as string;
+                    if (!string.IsNullOrWhiteSpace(displayName) &&
+                        displayName.Contains("PawnIO", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // 무시
+            }
+        }
+
+        string[] fallbackPaths =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO", "PawnIO.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", "PawnIO.sys")
+        ];
+
+        return fallbackPaths.Any(IsNonEmptyFile);
+    }
+
+    private async Task EnsurePawnIoInstalledAsync(string? stagingDir, Action<string> notify, CancellationToken ct)
+    {
+        string tempInstaller = Path.Combine(Path.GetTempPath(), "PawnIO_setup.exe");
+
+        try
+        {
+            string? localCandidate = !string.IsNullOrWhiteSpace(stagingDir)
+                ? FindCandidateFile(stagingDir, "PawnIO_setup.exe") ?? FindCandidateFile(stagingDir, "PawnIO.exe")
+                : null;
+
+            string installerToRun;
+            if (localCandidate != null)
+            {
+                notify("로컬 파일에서 PawnIO 설치기를 찾았습니다. 자동 설치를 시작합니다...");
+                installerToRun = localCandidate;
+            }
+            else
+            {
+                notify("PawnIO 설치기를 자동으로 내려받는 중입니다...");
+                bool downloaded = await DownloadWithRetryAsync(PawnIoInstallerUrl, tempInstaller, notify, ct);
+                if (!downloaded)
+                {
+                    notify("PawnIO 설치기 다운로드에 실패했습니다. 네트워크 연결을 확인해 주세요.");
+                    return;
+                }
+                installerToRun = tempInstaller;
+            }
+
+            // 무인 설치 인자 순차 시도
+            string[] silentArgs = ["/install /quiet /norestart", "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART", "/S"];
+            int exitCode = -1;
+
+            foreach (string args in silentArgs)
+            {
+                ct.ThrowIfCancellationRequested();
+                notify("PawnIO 드라이버를 설치하는 중입니다(관리자 승인 필요 시 허용해 주세요)...");
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = installerToRun,
+                    Arguments = args,
+                    Verb = "runas",
+                    UseShellExecute = true
+                };
+
+                try
+                {
+                    using var proc = Process.Start(psi);
+                    if (proc != null)
+                    {
+                        await proc.WaitForExitAsync(ct);
+                        exitCode = proc.ExitCode;
+                        if (exitCode == 0 || exitCode == 3010)
+                            break;
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
+                {
+                    notify("사용자 계정 컨트롤(UAC) 승인이 취소되어 PawnIO 설치를 건너뜁니다.");
+                    return;
+                }
+            }
+
+            if (exitCode == 3010)
+                notify("PawnIO 설치가 완료되었습니다. 일부 기능은 PC 재부팅 후 완전히 적용될 수 있습니다.");
+            else if (exitCode == 0)
+                notify("PawnIO 설치가 완료되었습니다.");
+            else
+                notify($"PawnIO 설치 종료 코드: {exitCode}");
+        }
+        finally
+        {
+            TryDeleteFile(tempInstaller);
+        }
+    }
+
+    private async Task EnsurePresentMonAsync(
+        string baseDir,
+        string? stagingDir,
+        Action<string> notify,
+        CancellationToken ct)
+    {
+        string targetDir = Path.Combine(baseDir, "Tools", "PresentMon");
+        string targetExe = Path.Combine(targetDir, "PresentMon.exe");
+        Directory.CreateDirectory(targetDir);
+
+        // 1. stagingDir에 PresentMon.exe가 있으면 우선 복사
+        if (!string.IsNullOrWhiteSpace(stagingDir))
+        {
+            string? localExe = FindCandidateFile(stagingDir, "PresentMon.exe");
+            if (localExe != null)
+            {
+                notify("로컬에서 PresentMon을 찾아 자동으로 배치하는 중입니다...");
+                CopyFileAtomically(localExe, targetExe);
+                return;
+            }
+        }
+
+        // 2. 다운로드(zip 또는 exe 자동 판별)
+        string tempArchive = Path.Combine(Path.GetTempPath(), "PresentMon_package.download");
+        string extractDir = Path.Combine(Path.GetTempPath(), "PresentMon_extract_" + Guid.NewGuid().ToString("N"));
+
+        try
+        {
+            notify("PresentMon을 자동으로 내려받는 중입니다...");
+            bool ok = await DownloadWithRetryAsync(PresentMonDownloadUrl, tempArchive, notify, ct);
+            if (!ok)
+            {
+                notify("PresentMon 다운로드에 실패했습니다.");
+                return;
+            }
+
+            if (IsZipFile(tempArchive))
+            {
+                notify("PresentMon 패키지를 압축 해제하고 배치하는 중입니다...");
+                Directory.CreateDirectory(extractDir);
+                ZipFile.ExtractToDirectory(tempArchive, extractDir, overwriteFiles: true);
+
+                string? foundExe = FindCandidateFile(extractDir, "PresentMon.exe")
+                    ?? Directory.EnumerateFiles(extractDir, "PresentMon*.exe", SearchOption.AllDirectories)
+                        .FirstOrDefault(IsNonEmptyFile);
+
+                if (foundExe != null)
+                {
+                    string? foundDir = Path.GetDirectoryName(foundExe);
+                    if (!string.IsNullOrEmpty(foundDir))
+                    {
+                        foreach (string file in Directory.GetFiles(foundDir))
+                        {
+                            string dest = Path.Combine(targetDir, Path.GetFileName(file));
+                            CopyFileAtomically(file, dest);
+                        }
+                    }
+                    notify("PresentMon 자동 배치가 완료되었습니다.");
+                }
+                else
+                {
+                    notify("다운로드된 패키지에서 PresentMon 실행 파일을 찾지 못했습니다.");
+                }
+            }
+            else
+            {
+                CopyFileAtomically(tempArchive, targetExe);
+                notify("PresentMon 자동 배치가 완료되었습니다.");
+            }
+        }
+        finally
+        {
+            TryDeleteFile(tempArchive);
+            try
+            {
+                if (Directory.Exists(extractDir))
+                    Directory.Delete(extractDir, recursive: true);
+            }
+            catch
+            {
+                // 무시
+            }
         }
     }
 
@@ -164,7 +422,7 @@ public sealed class StartupDependencyService
             notify($"웹 리소스 다운로드 중: {fileName}");
             bool downloaded = await DownloadWithRetryAsync(url, destPath, notify, ct);
             if (!downloaded)
-                notify($"웹 리소스 준비 실패({fileName}) — 온라인 연결 또는 로컬 파일 배치를 확인해 주세요.");
+                notify($"웹 리소스 준비 실패({fileName})");
         }
     }
 
@@ -179,16 +437,14 @@ public sealed class StartupDependencyService
             string? candidate = FindCandidateFile(stagingDir, fileName);
             if (candidate == null)
             {
-                notify($"런타임 원본을 찾지 못했습니다: {fileName} (경로: {stagingDir})");
+                notify($"런타임 원본을 찾지 못했습니다: {fileName}");
                 continue;
             }
 
             try
             {
                 notify($"런타임 파일 복사 중: {fileName}");
-                string tmpPath = destPath + ".tmp";
-                File.Copy(candidate, tmpPath, overwrite: true);
-                File.Move(tmpPath, destPath, overwrite: true);
+                CopyFileAtomically(candidate, destPath);
             }
             catch (Exception ex)
             {
@@ -203,7 +459,7 @@ public sealed class StartupDependencyService
 
         try
         {
-            notify("Microsoft Edge WebView2 런타임 설치 파일을 내려받는 중입니다...");
+            notify("WebView2 런타임 설치 파일을 내려받는 중입니다...");
             bool ok = await DownloadWithRetryAsync(WebView2EvergreenInstallerUrl, tempInstaller, notify, ct);
             if (!ok)
             {
@@ -223,7 +479,7 @@ public sealed class StartupDependencyService
             if (process != null)
             {
                 await process.WaitForExitAsync(ct);
-                notify($"WebView2 설치 프로세스 종료(코드: {process.ExitCode})");
+                notify($"WebView2 설치 완료(코드: {process.ExitCode})");
             }
         }
         catch (OperationCanceledException)
@@ -236,15 +492,7 @@ public sealed class StartupDependencyService
         }
         finally
         {
-            try
-            {
-                if (File.Exists(tempInstaller))
-                    File.Delete(tempInstaller);
-            }
-            catch
-            {
-                // 임시 파일 정리 실패는 무시
-            }
+            TryDeleteFile(tempInstaller);
         }
     }
 
@@ -302,6 +550,31 @@ public sealed class StartupDependencyService
         }
 
         return false;
+    }
+
+    private static void CopyFileAtomically(string sourcePath, string destPath)
+    {
+        string? dir = Path.GetDirectoryName(destPath);
+        if (!string.IsNullOrEmpty(dir))
+            Directory.CreateDirectory(dir);
+
+        string tmpPath = destPath + ".tmp";
+        File.Copy(sourcePath, tmpPath, overwrite: true);
+        File.Move(tmpPath, destPath, overwrite: true);
+    }
+
+    private static bool IsZipFile(string path)
+    {
+        try
+        {
+            if (!IsNonEmptyFile(path)) return false;
+            using var fs = File.OpenRead(path);
+            return fs.ReadByte() == 'P' && fs.ReadByte() == 'K';
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static string? FindCandidateFile(string rootDir, string fileName)

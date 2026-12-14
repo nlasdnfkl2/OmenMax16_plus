@@ -54,7 +54,7 @@ public sealed class AppSettings
     public int AmdFastWatts { get; set; } = DefaultAmdFastWatts;
     public int AmdSlowWatts { get; set; } = DefaultAmdSlowWatts;
 
-    // ── 공통 GPU / P-코어 / 초기 설정 / 세션 설정 ──────────────────
+    // ── 공통 GPU / P-코어 / 초기 설정 / 자동 실행 / 세션 설정 ────
     public int GpuClockCapMhz { get; set; } = 0;
     public bool GpuCtgpEnabled { get; set; } = true;
     public bool GpuDynamicBoostEnabled { get; set; } = true;
@@ -63,6 +63,7 @@ public sealed class AppSettings
     public List<ProcessAffinityRule> ProcessAffinityRules { get; set; } = new();
     public bool InitialSetupCompleted { get; set; }
     public string InitialPresetName { get; set; } = "균형 게임";
+    public bool AutoStartTaskScheduler { get; set; }
 
     public bool SessionActive { get; set; }
     public DateTime LastActiveUtc { get; set; } = DateTime.MinValue;

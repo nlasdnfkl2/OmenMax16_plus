@@ -1215,6 +1215,8 @@
             activePresetLabel: 'BALANCED',
             presetSummaries: { efficient: '', balanced: '', performance: '' },
             fanMode: 'auto', refreshRate: 240, isLocked: true,
+            autoStartTaskScheduler: false,
+            taskSchedulerStatus: '',
             platformFamily: 'OMEN MAX 16',
             cpuVendor: '',
             maxTppWatts: 0,
@@ -1356,7 +1358,8 @@
           tppCpu: 80,
           gpuCtgp: true,
           gpuDynamicBoost: true,
-          gpuClockCap: 0
+          gpuClockCap: 0,
+          autoStartTaskScheduler: false
         });
         var setupModal = setupModalState[0], setSetupModal = setupModalState[1];
 
@@ -1479,7 +1482,8 @@
             tppCpu: tc,
             gpuCtgp: (curUi.gpuCtgp != null) ? !!curUi.gpuCtgp : true,
             gpuDynamicBoost: (curUi.gpuDynamicBoost != null) ? !!curUi.gpuDynamicBoost : true,
-            gpuClockCap: numOr(curUi.gpuClockCap, 0)
+            gpuClockCap: numOr(curUi.gpuClockCap, 0),
+            autoStartTaskScheduler: !!curUi.autoStartTaskScheduler
           });
         }
 
@@ -1637,6 +1641,10 @@
                   var nextSpec = resolveHardwareProfile(nextStats);
                   if (d.ui.isInitialSetupRequired && !prev.ui.isInitialSetupRequired) {
                     openInitialSetupWithSpec(nextSpec, nextStats.ui);
+                  } else if (typeof d.ui.autoStartTaskScheduler === 'boolean') {
+                    setSetupModal(function (sm) {
+                      return sm.open ? Object.assign({}, sm, { autoStartTaskScheduler: d.ui.autoStartTaskScheduler }) : sm;
+                    });
                   }
                   setPriorityModal(function (pm) {
                     if (!pm.open) return pm;
@@ -2646,7 +2654,25 @@
                   onChange: function (v) { setSetupModal(function (s) { return Object.assign({}, s, { gpuCtgp: v, gpuDynamicBoost: v }); }); },
                   isDark: isDark
                 })
-              ]) : null
+              ]) : null,
+              e('div', { key: 'sched-row', className: 'flex items-center justify-between pt-1 border-t ' + (isDark ? 'border-[#282d3f]' : 'border-[#e4e8f1]') }, [
+                e('div', { key: 'l-wrap', className: 'flex flex-col min-w-0 pr-2' }, [
+                  e('span', { key: 'l', className: 'text-[8.5px] font-semibold ' + strongText }, '로그온 시 작업 스케줄러 자동 실행'),
+                  ui.taskSchedulerStatus ? e('span', { key: 'st', className: 'text-[7px] truncate ' + mutedText, title: ui.taskSchedulerStatus }, ui.taskSchedulerStatus) : null
+                ]),
+                e(ToggleSwitch, {
+                  key: 'tg',
+                  checked: !!setupModal.autoStartTaskScheduler,
+                  onChange: function (v) {
+                    setSetupModal(function (s) { return Object.assign({}, s, { autoStartTaskScheduler: v }); });
+                    setStats(function (prev) {
+                      return Object.assign({}, prev, { ui: Object.assign({}, prev.ui, { autoStartTaskScheduler: v }) });
+                    });
+                    sendCmd('SET_TASK_SCHEDULER_AUTO_START', { enabled: v });
+                  },
+                  isDark: isDark
+                })
+              ])
             ]),
 
             e('div', { key: 'ft', className: 'flex items-center justify-between gap-1.5 pt-0.5' }, [
@@ -2676,7 +2702,8 @@
                       tppCpuWatts: clampedSetupTppCpu,
                       gpuCtgp: !!setupModal.gpuCtgp,
                       gpuDynamicBoost: !!setupModal.gpuDynamicBoost,
-                      gpuClockCap: setupModal.gpuClockCap
+                      gpuClockCap: setupModal.gpuClockCap,
+                      autoStartTaskScheduler: !!setupModal.autoStartTaskScheduler
                     };
                     sendCmd('SAVE_INITIAL_SETUP', payload);
                     setStats(function (prev) {
@@ -2689,7 +2716,8 @@
                           tpp250AutoBalance: payload.tppAutoBalance,
                           tppCpuWatts: payload.tppCpuWatts,
                           gpuCtgp: payload.gpuCtgp,
-                          gpuDynamicBoost: payload.gpuDynamicBoost
+                          gpuDynamicBoost: payload.gpuDynamicBoost,
+                          autoStartTaskScheduler: payload.autoStartTaskScheduler
                         })
                       });
                     });

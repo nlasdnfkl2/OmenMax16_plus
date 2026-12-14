@@ -1,2197 +1,2078 @@
-#nullable enable
-using Microsoft.Web.WebView2.Core;
-using Microsoft.Web.WebView2.WinForms;
-using Microsoft.Win32;
-using OmenMax16.Models;
-using OmenMax16.Services;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Management;
 using System.Net.Http;
-using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using static OmenMax16.Services.SettingsStore;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Win32;
 
-[assembly: SuppressMessage("", "WFO1000")]
-
-namespace OmenMax16.Forms;
-
-public partial class FormMain : Form
+namespace OmenMax16_plus
 {
-    private const int LogicalWidth = 468;
-    private const int DefaultLogicalHeight = 418;
-    private const int MinLogicalHeight = 260;
-    private const int MaxLogicalHeight = 760;
-    private const int VkLaunchApp2 = 0xB7; // 계산기 키 (Start App 2)
-
-    private const int WmHotKey = 0x0312;
-    private const uint ModAlt = 0x0001;
-    private const uint ModNoRepeat = 0x4000;
-    private const int HotkeyIdGameHud = 9001;
-    private const int HotkeyIdMediaHud = 9002;
-    private const uint VkX = 0x58; // X 키
-    private const uint VkV = 0x56; // V 키
-
-    private static readonly PropertyInfo? LegacyPCoreListProp = typeof(AppSettings).GetProperty("PCoreProcesses");
-    private static readonly HttpClient SharedBootstrapHttpClient = new() { Timeout = TimeSpan.FromSeconds(25) };
-
-    private readonly HardwarePlatformInfo _platform = HardwarePlatformDetector.Current;
-    private readonly StartupDependencyService _dependencyService;
-    private HardwareCombinedMonitoringService? _hwMonitor;
-    private BatteryMonitoringService? _battery;
-
-    private bool _gpuActive;
-    private int _gpuD0Samples;
-    private readonly bool _gpuPresent;
-    private volatile bool _gpuEnabled;
-    private DateTime _lastGpuEnabledCheckUtc = DateTime.MinValue;
-
-    private readonly object _wmiLock = new();
-    private readonly object _stateLock = new();
-    private readonly object _gpuLimitLock = new();
-    private readonly object _settingsLock = new();
-    private readonly object _presetLock = new();
-
-    private readonly HpOmenBiosTransport _biosTransport = new();
-    private readonly HpOmenFanController _fanController;
-    private readonly HpOmenGpuPowerController _gpuPower;
-    private readonly PowerLimitService _powerLimitService = new();
-    private readonly GitHubUpdateService _updateService = new("nlasdnfkl2", "OmenMax16_plus");
-    private readonly OmenKeyService _omenKeyService = new();
-    private readonly CancellationTokenSource _monitoringCts = new();
-    private ManagementEventWatcher? _fnPEventWatcher;
-    private long _lastFnPTriggerTick;
-    private long _lastCalcKeyTick;
-
-    private int _updateCheckBusy;
-    private bool _startupUpdateChecked;
-    private volatile string _bootstrapStatus = "필수 항목 확인 대기 중...";
-
-    private Icon? _appIcon;
-    private Icon? _trayIcon;
-    private NotifyIcon? _tray;
-    private WebView2 _webView = null!;
-    private volatile bool _isWebViewReady;
-    private volatile bool _isFormVisible;
-    private int _webViewRetryCount;
-    private bool _isWebViewRebuilding;
-
-    private FormGameHud? _hud;
-    private FormMediaHud? _mediaHud;
-    private FormPresetToastOsd? _presetToast;
-    private bool _isDarkTheme;
-    private bool _isPinnedOpen;
-
-    private CpuStatus _lastCpu = new();
-    private GpuStatus _lastGpu = new();
-    private BatteryStatus _lastBattery = new();
-    private HpOmenFanReadings? _lastFan;
-
-    private FanCurveDefinition? _coolCurve;
-    private FanCurveDefinition? _quietCurve;
-    private DateTime _lastFanApplyUtc = DateTime.MinValue;
-    private DateTime _lastFanKeepAliveUtc = DateTime.MinValue;
-    private DateTime _lastBiosThermalKeepAliveUtc = DateTime.MinValue;
-    private DateTime _lastEcUnlockPulseUtc = DateTime.MinValue;
-    private DateTime _lastCpuTuneReapplyUtc = DateTime.MinValue;
-    private int? _lastCpuFanRequest;
-    private int? _lastGpuFanRequest;
-    private int _fanDecreaseHoldCount;
-    private int _autoModeLowPowerSamples;
-
-    private int? _gpuClockCapMhz;
-    private int? _gpuClockCapAppliedMhz;
-    private int _clockCapFailCount;
-    private int _clockCapBusy;
-    private bool _gpuCtgp = true;
-    private byte _gpuDState = 1;
-    private bool _gpuDynamicBoost = true;
-    private int _gpuModeWatts;
-    private string _gpuModeStatus = "GPU 대기 중";
-
-    private int _targetLogicalHeight = DefaultLogicalHeight;
-    private AppSettings _settings = new();
-    private PowerPresetsFile _powerPresets = new();
-    private string _activePresetKey = "balanced"; // "efficient" (ECO) | "balanced" (BALANCED) | "performance" (MAX)
-    private System.Threading.Timer? _sessionTimer;
-
-    private ToolStripMenuItem? _trayItemHud, _trayItemMediaHud, _trayItemFanAuto, _trayItemFanQuiet, _trayItemFanCool;
-    private ToolStripMenuItem? _trayItemPowerEco, _trayItemPowerBalanced, _trayItemPowerMax;
-
-    private string _fanError = "";
-    private bool _fanCommandBusy;
-    private readonly bool _fanSupported;
-    private bool _coolMode, _quietMode, _fanOverrideApplied;
-    private bool _initialEcFanSynced;
-    private volatile bool _closing;
-    private int _sensorReadFailCount;
-
-    private bool _isBatteryLimitActive;
-    private string _lastCpuTuningStatus = "";
-
-    private int _cpuPl1Watts, _cpuPl2Watts, _cpuTauSeconds, _amdUvOffset, _tppCpuSimultaneousWatts;
-    private bool _tpp250AutoBalance = true;
-    private PCoreAffinityService _pCoreAffinity = null!;
-    private bool _isInitialSetupRequired;
-    private int _uiRefreshBusy;
-
-    [DllImport("user32.dll")] private static extern ushort ReleaseCapture();
-    [DllImport("user32.dll")] private static extern uint SendMessage(IntPtr hWnd, uint msg, uint wp, uint lp);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool DestroyIcon(IntPtr hIcon);
-    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
-    [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern bool EnumDisplaySettings(string? deviceName, int modeNum, ref DEVMODE devMode);
-    [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int ChangeDisplaySettings(ref DEVMODE devMode, uint flags);
-
-    public static void DragWindow(IntPtr handle) { ReleaseCapture(); SendMessage(handle, 0x112, 0xF012, 0); }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-    private struct DEVMODE
+    public partial class FormMain : Form
     {
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmDeviceName;
-        public ushort dmSpecVersion, dmDriverVersion, dmSize, dmDriverExtra;
-        public uint dmFields;
-        public int dmPositionX, dmPositionY, dmDisplayOrientation, dmDisplayFixedOutput;
-        public short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string dmFormName;
-        public ushort dmLogPixels;
-        public uint dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
-        public uint dmICMMethod, dmICMIntent, dmMediaType, dmDitherType, dmReserved1, dmReserved2, dmPanningWidth, dmPanningHeight;
-    }
+        private const string CurrentAppVersion = "2.1.1";
+        private const string GitHubRepoApiUrl = "https://api.github.com/repos/nlasdnfkl2/OmenMax16_plus/releases/latest";
+        private const string GitHubReleasesFallbackUrl = "https://github.com/nlasdnfkl2/OmenMax16_plus/releases";
+        private const string TaskName = "OmenMax16_Plus_AutoStart";
 
-    public FormMain()
-    {
-        InitializeComponent();
-        _dependencyService = new StartupDependencyService(SharedBootstrapHttpClient, _platform.IsAmd);
-        _isDarkTheme = DetectSystemDarkTheme();
-        _cpuPl1Watts = _platform.CpuProfile.DefaultPl1Watts;
-        _cpuPl2Watts = _platform.CpuProfile.DefaultPl2Watts;
-        _cpuTauSeconds = _platform.CpuProfile.DefaultTauSeconds;
-        _tppCpuSimultaneousWatts = _platform.CpuProfile.DefaultTppCpuWatts;
-        _gpuModeWatts = _platform.GpuProfile.MaxWatts;
-        _lastCpuTuningStatus = $"{_platform.CpuShortName} 전력 제어 준비됨";
-
-        _gpuPresent = _platform.HasDiscreteGpu || GpuPowerEnforcer.IsGpuPresent();
-        _gpuEnabled = _gpuPresent && GpuPowerEnforcer.IsGpuEnabled();
-        _lastGpuEnabledCheckUtc = DateTime.UtcNow;
-
-        _fanController = new HpOmenFanController(_biosTransport);
-        _gpuPower = new HpOmenGpuPowerController(_biosTransport);
-        _fanSupported = _fanController.IsAvailable(out string fanMsg);
-        if (!_fanSupported) _fanError = $"팬 인터페이스 미지원: {fanMsg}";
-
-        LoadSavedCurves();
-        InitPersistedSettings();
-
-        _pCoreAffinity = new PCoreAffinityService(_platform.IsAmd, _settings.ToServiceRules());
-        _pCoreAffinity.EnforceNow();
-
-        Text = _platform.PlatformFamily;
-        AutoScaleMode = AutoScaleMode.None;
-        ApplyWindowSize();
-        FormBorderStyle = FormBorderStyle.None;
-        StartPosition = FormStartPosition.CenterScreen;
-        ShowInTaskbar = KeyPreview = true;
-        BackColor = _isDarkTheme ? Color.FromArgb(18, 20, 28) : Color.FromArgb(246, 247, 251);
-
-        string logoPath = Path.Combine(AppContext.BaseDirectory, "logo.png");
-        _appIcon = LoadPngAsIcon(logoPath, 64);
-        _trayIcon = LoadPngAsIcon(logoPath, 32);
-        if (_appIcon != null) Icon = _appIcon;
-
-        _webView = new WebView2 { Dock = DockStyle.Fill };
-        Controls.Add(_webView);
-        _isBatteryLimitActive = GetHpBatteryHealthManagerStatus();
-
-        HandleCreated += (_, _) => RegisterGlobalOverlayHotkeys();
-        Shown += (_, _) => _isFormVisible = true;
-        VisibleChanged += (_, _) => { if (!IsDisposed) _isFormVisible = Visible; };
-        DpiChanged += (_, _) => { ApplyWindowSize(); PositionAboveTaskbar(); };
-        Load += async (_, _) =>
+        private static readonly HttpClient SharedHttpClient = new HttpClient
         {
-            ApplyWindowSize();
-            PositionAboveTaskbar();
-            if (Environment.TickCount64 < 120_000)
-            {
-                try { await Task.Delay(3000, _monitoringCts.Token); }
-                catch (OperationCanceledException) { return; }
-            }
-            if (_closing || IsDisposed) return;
-
-            await RunStartupGateAsync(_monitoringCts.Token);
-            if (_closing || IsDisposed || _monitoringCts.IsCancellationRequested) return;
-
-            await InitializeWebViewAsync();
-            if (_closing || IsDisposed || _monitoringCts.IsCancellationRequested) return;
-
-            _ = Task.Run(() => HardwareMonitoringLoop(_monitoringCts.Token), _monitoringCts.Token);
-        };
-        Deactivate += (_, _) => { if (!_closing && !_isPinnedOpen) Hide(); };
-        KeyDown += OnFormKeyDown;
-
-        CreateTray();
-        _omenKeyService.DiagnosticMessage += AppSettingsStore.Log;
-        _omenKeyService.OmenKeyPressed += OnOmenKeySignalReceived;
-        _omenKeyService.Start();
-        StartFnPWatcher();
-    }
-
-    private async Task RunStartupGateAsync(CancellationToken ct)
-    {
-        string stagingDir = Path.Combine(AppContext.BaseDirectory, "Assets", "deps");
-        DependencyCheckResult result = await _dependencyService.EnsureAllReadyAsync(
-            AppContext.BaseDirectory,
-            stagingDir,
-            message =>
-            {
-                _bootstrapStatus = message;
-                AppSettingsStore.Log(message);
-                SafeBeginInvoke(() =>
-                {
-                    if (_closing || IsDisposed) return;
-                    if (_tray != null)
-                        _tray.Text = TruncateTrayText($"{_platform.PlatformFamily} - {message}");
-                    if (_isWebViewReady)
-                        PostToWeb(new { cmd = "BOOTSTRAP_STATUS", status = message });
-                });
-            },
-            ct);
-
-        if (_closing || IsDisposed || ct.IsCancellationRequested) return;
-
-        if (result.PlatformRuntimeReady)
-        {
-            ApplyCpuTuningSync(IsGpuHeavyNow());
-        }
-        else if (result.MissingItems.Count > 0)
-        {
-            AppSettingsStore.Log($"부트스트랩 미완료 항목 안내: {string.Join(", ", result.MissingItems)}");
-        }
-    }
-
-    private static string TruncateTrayText(string text) =>
-        text.Length <= 120 ? text : text[..117] + "...";
-
-    private void RegisterGlobalOverlayHotkeys()
-    {
-        if (!IsHandleCreated || _closing || IsDisposed) return;
-
-        bool okX = RegisterHotKey(Handle, HotkeyIdGameHud, ModAlt | ModNoRepeat, VkX);
-        bool okV = RegisterHotKey(Handle, HotkeyIdMediaHud, ModAlt | ModNoRepeat, VkV);
-
-        if (!okX) AppSettingsStore.Log("전역 단축키 등록 실패: Alt+X (게임 오버레이)");
-        if (!okV) AppSettingsStore.Log("전역 단축키 등록 실패: Alt+V (미디어 오버레이)");
-    }
-
-    private void UnregisterGlobalOverlayHotkeys()
-    {
-        if (!IsHandleCreated) return;
-        try { UnregisterHotKey(Handle, HotkeyIdGameHud); } catch { }
-        try { UnregisterHotKey(Handle, HotkeyIdMediaHud); } catch { }
-    }
-
-    protected override void WndProc(ref Message m)
-    {
-        if (m.Msg == WmHotKey)
-        {
-            int hotkeyId = m.WParam.ToInt32();
-            if (hotkeyId == HotkeyIdGameHud)
-            {
-                ToggleOverlay(ref _hud, () => new FormGameHud(this, _isDarkTheme));
-                return;
-            }
-            if (hotkeyId == HotkeyIdMediaHud)
-            {
-                ToggleOverlay(ref _mediaHud, () => new FormMediaHud(_isDarkTheme));
-                return;
-            }
-        }
-
-        base.WndProc(ref m);
-    }
-
-    private void OnFormKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.KeyCode == Keys.LaunchApplication2 || (int)e.KeyCode == VkLaunchApp2)
-        {
-            Interlocked.Exchange(ref _lastCalcKeyTick, Environment.TickCount64);
-            return;
-        }
-        if (e.KeyCode == Keys.Escape && !_isPinnedOpen)
-        {
-            Hide();
-            e.Handled = true;
-        }
-    }
-
-    private bool IsCalculatorKeyRecentlyPressed()
-    {
-        long now = Environment.TickCount64;
-        short state = GetAsyncKeyState(VkLaunchApp2);
-        if ((state & 0x8001) != 0)
-        {
-            Interlocked.Exchange(ref _lastCalcKeyTick, now);
-            return true;
-        }
-        long last = Interlocked.Read(ref _lastCalcKeyTick);
-        return last > 0 && (now - last) < 350;
-    }
-
-    private void OnOmenKeySignalReceived()
-    {
-        if (_closing || IsDisposed) return;
-        // 오멘 키 옆 계산기 키(VK_LAUNCH_APP2 / Start App 2) 입력 시 오작동 차단
-        if (IsCalculatorKeyRecentlyPressed()) return;
-        SafeBeginInvoke(ToggleFromOmenKey);
-    }
-
-    private void ToggleFromOmenKey()
-    {
-        if (IsCalculatorKeyRecentlyPressed()) return;
-        if (Visible && ContainsFocus) { if (!_isPinnedOpen) Hide(); }
-        else OpenFromTray();
-    }
-
-    private static bool DetectSystemDarkTheme()
-    {
-        try
-        {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-            if (key?.GetValue("AppsUseLightTheme") is int val) return val == 0;
-        }
-        catch { }
-        return false;
-    }
-
-    private void StartFnPWatcher()
-    {
-        try
-        {
-            var scope = new ManagementScope(@"\\.\root\wmi");
-            scope.Connect();
-            _fnPEventWatcher = new ManagementEventWatcher(scope, new WqlEventQuery("SELECT * FROM hpqBEvnt"));
-            _fnPEventWatcher.EventArrived += OnHpBiosEventArrived;
-            _fnPEventWatcher.Start();
-        }
-        catch (Exception ex) { AppSettingsStore.Log($"Fn+P WMI 이벤트 감시 초기화 실패: {ex.Message}"); }
-    }
-
-    private void StopFnPWatcher()
-    {
-        var watcher = Interlocked.Exchange(ref _fnPEventWatcher, null);
-        if (watcher == null) return;
-        try { watcher.EventArrived -= OnHpBiosEventArrived; watcher.Stop(); watcher.Dispose(); } catch { }
-    }
-
-    private static uint ExtractUInt32FromWmiValue(object? val)
-    {
-        if (val is null) return 0u;
-        if (val is byte[] bytes)
-        {
-            if (bytes.Length >= 4) return BitConverter.ToUInt32(bytes, 0);
-            if (bytes.Length == 2) return BitConverter.ToUInt16(bytes, 0);
-            return bytes.Length == 1 ? bytes[0] : 0u;
-        }
-        return val switch
-        {
-            uint u => u,
-            int i => unchecked((uint)i),
-            ushort us => us,
-            short s => unchecked((uint)s),
-            ulong ul => unchecked((uint)ul),
-            long l => unchecked((uint)l),
-            byte b => b,
-            _ => TryConvertUInt32(val)
-        };
-        static uint TryConvertUInt32(object v) { try { return Convert.ToUInt32(v); } catch { return 0u; } }
-    }
-
-    private void OnHpBiosEventArrived(object sender, EventArrivedEventArgs e)
-    {
-        if (_closing || IsDisposed) return;
-        try
-        {
-            uint eventId = ExtractUInt32FromWmiValue(e.NewEvent.Properties["EventID"]?.Value);
-            uint eventData = ExtractUInt32FromWmiValue(e.NewEvent.Properties["EventData"]?.Value);
-
-            // HP OMEN Max 16 Fn+P 성능 모드 전환 키: EventID=27, EventData=7 (0x7)
-            bool isFnPEvent = (eventId == 27 && eventData == 7u) || (eventId == 29 && eventData is 8615u or 8616u);
-            if (!isFnPEvent) return;
-
-            long nowTick = Environment.TickCount64;
-            if (nowTick - Interlocked.Read(ref _lastFnPTriggerTick) < 450) return;
-            Interlocked.Exchange(ref _lastFnPTriggerTick, nowTick);
-            SafeBeginInvoke(CyclePresetFromFnP);
-        }
-        catch { }
-    }
-
-    private void CyclePresetFromFnP()
-    {
-        if (_closing || IsDisposed) return;
-        string currentKey;
-        lock (_presetLock) { currentKey = _activePresetKey; }
-
-        string nextKey = NormalizePresetKey(currentKey) switch
-        {
-            "efficient" => "balanced",
-            "balanced" => "performance",
-            _ => "efficient"
+            Timeout = TimeSpan.FromSeconds(10)
         };
 
-        SelectHardwarePreset(nextKey);
-        ShowPresetOsd(nextKey);
-    }
+        private static readonly string ConfigDirectory = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "OmenMax16_plus");
 
-    private void ShowPresetOsd(string presetKey)
-    {
-        if (_closing || IsDisposed) return;
-        try
+        private static readonly string PowerPresetsFilePath = Path.Combine(ConfigDirectory, "power-presets.json");
+        private static readonly string FanCurveFilePath = Path.Combine(ConfigDirectory, "fan-curve.json");
+        private static readonly string QuietFanCurveFilePath = Path.Combine(ConfigDirectory, "quiet-fan-curve.json");
+
+        private const int DefaultCpuMinWatts = 15;
+        private const int DefaultCpuMaxWatts = 140;
+        private const int DefaultGpuMinWatts = 35;
+        private const int DefaultGpuMaxWatts = 175;
+
+        private WebView2 _webView;
+        private NotifyIcon _trayIcon;
+        private ContextMenuStrip _trayMenu;
+        private bool _isWebViewReady;
+        private bool _isExiting;
+
+        private CancellationTokenSource _monitoringCts;
+        private Task _hardwareLoopTask;
+        private Task _processLoopTask;
+        private readonly SemaphoreSlim _pollingSemaphore = new SemaphoreSlim(1, 1);
+
+        // WMI / Hardware cache
+        private ManagementScope _wmiScope;
+        private readonly object _wmiLock = new object();
+        private bool _hasLoggedWmiError;
+        private bool _hasLoggedPerfCounterError;
+        private PerformanceCounter _cpuCounter;
+        private PerformanceCounter _gpu3dCounter;
+        private PerformanceCounter _gpuCopyCounter;
+        private PerformanceCounter _gpuVideoCounter;
+        private PerformanceCounter _gpuComputeCounter;
+
+        // Platform & Power limits
+        private string _detectedPlatform = "Intel / NVIDIA Platform";
+        private int _cpuMinWatts = DefaultCpuMinWatts;
+        private int _cpuMaxWatts = DefaultCpuMaxWatts;
+        private int _gpuMinWatts = DefaultGpuMinWatts;
+        private int _gpuMaxWatts = DefaultGpuMaxWatts;
+
+        // Current telemetry & settings state
+        private double _cpuUsage;
+        private double _cpuTempC = 48.0;
+        private double _cpuPowerW = 18.0;
+        private int _cpuClockMhz = 2400;
+
+        private double _gpuUsage;
+        private double _gpuTempC = 44.0;
+        private double _gpuPowerW = 12.0;
+        private int _gpuClockMhz = 1200;
+
+        private double _memoryUsage;
+        private double _memoryUsedGb;
+        private double _memoryTotalGb = 32.0;
+
+        private int _fan1Rpm;
+        private int _fan2Rpm;
+        private int _fan1Duty = 28;
+        private int _fan2Duty = 28;
+        private string _fanMode = "AUTO"; // AUTO | MANUAL | QUIET | MAX
+        private string _performanceMode = "BALANCED"; // ECO | BALANCED | MAX
+        private int _cpuPl1Watts = 65;
+        private int _cpuPl2Watts = 115;
+        private int _gpuTgpWatts = 115;
+        private bool _autoApplyOnStart = true;
+
+        private Dictionary<string, PowerPresetConfig> _powerPresets;
+        private List<FanCurvePoint> _fanCurve;
+        private List<FanCurvePoint> _quietFanCurve;
+
+        // Process & Affinity management
+        private readonly ConcurrentDictionary<int, int> _processAffinityMap = new ConcurrentDictionary<int, int>();
+        private readonly object _processListLock = new object();
+        private List<ProcessSnapshotItem> _latestProcessList = new List<ProcessSnapshotItem>();
+        private int _logicalCoreCount = Math.Max(1, Environment.ProcessorCount);
+
+        // Latest update info
+        private UpdateCheckResult _latestUpdateInfo = new UpdateCheckResult
         {
-            if (_presetToast == null || _presetToast.IsDisposed)
-                _presetToast = new FormPresetToastOsd();
-            _presetToast.ShowPreset(NormalizePresetKey(presetKey), _isDarkTheme);
-        }
-        catch (Exception ex) { AppSettingsStore.Log($"프리셋 OSD 표시 실패: {ex.Message}"); }
-    }
+            CurrentVersion = CurrentAppVersion,
+            LatestVersion = CurrentAppVersion,
+            HasUpdate = false,
+            ReleaseUrl = GitHubReleasesFallbackUrl,
+            ReleaseName = $"v{CurrentAppVersion}",
+            PublishedAt = "",
+            ReleaseNotes = ""
+        };
 
-    private static Icon? LoadPngAsIcon(string path, int size)
-    {
-        try
+        private sealed class PowerPresetConfig
         {
-            if (!File.Exists(path)) return null;
-            using var src = new Bitmap(path);
-            using var resized = new Bitmap(size, size, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(resized))
-            {
-                g.CompositingQuality = CompositingQuality.HighQuality;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.SmoothingMode = SmoothingMode.HighQuality;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.Clear(Color.Transparent);
-                g.DrawImage(src, 0, 0, size, size);
-            }
-            IntPtr hIcon = resized.GetHicon();
-            try { using var temp = Icon.FromHandle(hIcon); return (Icon)temp.Clone(); }
-            finally { DestroyIcon(hIcon); }
-        }
-        catch { return null; }
-    }
-
-    private void SafeBeginInvoke(Action action)
-    {
-        if (_closing || IsDisposed || !IsHandleCreated) return;
-        try { BeginInvoke(action); } catch { }
-    }
-
-    private void ApplyWindowSize()
-    {
-        int dpi = IsHandleCreated ? DeviceDpi : 96;
-        double scale = Math.Max(1.0, dpi / 96.0);
-        Rectangle workArea = Screen.FromPoint(Location.IsEmpty ? Cursor.Position : Location).WorkingArea;
-        int logicalH = Math.Clamp(_targetLogicalHeight, MinLogicalHeight, MaxLogicalHeight);
-        Size scaled = new(
-            Math.Min((int)Math.Round(LogicalWidth * scale), Math.Max(360, workArea.Width - 24)),
-            Math.Min((int)Math.Round(logicalH * scale), Math.Max(240, workArea.Height - 24)));
-        MinimumSize = MaximumSize = ClientSize = scaled;
-    }
-
-    private void HandleResizeWindowRequest(JsonElement root)
-    {
-        if (_closing || IsDisposed) return;
-        JsonElement target = root.TryGetProperty("payload", out var p) && p.ValueKind == JsonValueKind.Object ? p : root;
-        if (!target.TryGetProperty("height", out var hProp) || !hProp.TryGetInt32(out int requestedHeight)) return;
-
-        int clampedLogicalH = Math.Clamp(requestedHeight, MinLogicalHeight, MaxLogicalHeight);
-        if (Math.Abs(clampedLogicalH - _targetLogicalHeight) < 2) return;
-
-        _targetLogicalHeight = clampedLogicalH;
-        SafeBeginInvoke(() => { if (!_closing && !IsDisposed) { ApplyWindowSize(); PositionAboveTaskbar(); } });
-    }
-
-    private async Task InitializeWebViewAsync()
-    {
-        try
-        {
-            if (_closing || IsDisposed) return;
-            _isWebViewReady = false;
-
-            if (_webView.CoreWebView2 == null)
-            {
-                string userData = Path.Combine(CurveDir, "WebView2");
-                Directory.CreateDirectory(userData);
-                var env = await CoreWebView2Environment.CreateAsync(null, userData, new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = "--disable-gpu" });
-                if (_closing || IsDisposed || _webView.IsDisposed) return;
-                await _webView.EnsureCoreWebView2Async(env);
-                if (_closing || IsDisposed || _webView.IsDisposed) return;
-            }
-
-            _webView.DefaultBackgroundColor = _isDarkTheme ? Color.FromArgb(18, 20, 28) : Color.FromArgb(246, 247, 251);
-            var core = _webView.CoreWebView2;
-            core.Settings.AreDefaultContextMenusEnabled = core.Settings.IsZoomControlEnabled = false;
-
-            core.ProcessFailed -= OnWebViewProcessFailed;
-            core.ProcessFailed += OnWebViewProcessFailed;
-            core.NavigationCompleted -= OnWebViewNavigationCompleted;
-            core.NavigationCompleted += OnWebViewNavigationCompleted;
-            core.WebMessageReceived -= OnWebViewMessageReceived;
-            core.WebMessageReceived += OnWebViewMessageReceived;
-
-            string webDir = Path.Combine(AppContext.BaseDirectory, "Assets", "web");
-            bool localOk = new[] { "tailwind.js", "react.production.min.js", "react-dom.production.min.js" }
-                .All(f => File.Exists(Path.Combine(webDir, f)) && new FileInfo(Path.Combine(webDir, f)).Length > 0);
-            if (localOk)
-                core.SetVirtualHostNameToFolderMapping("omenmax.local", webDir, CoreWebView2HostResourceAccessKind.Allow);
-
-            string html = GetHtmlContent();
-            if (localOk)
-            {
-                html = html
-                    .Replace("https://cdn.tailwindcss.com", "https://omenmax.local/tailwind.js")
-                    .Replace("https://unpkg.com/react@18/umd/react.production.min.js", "https://omenmax.local/react.production.min.js")
-                    .Replace("https://unpkg.com/react-dom@18/umd/react-dom.production.min.js", "https://omenmax.local/react-dom.production.min.js");
-            }
-            core.NavigateToString(html);
-            _webViewRetryCount = 0;
-        }
-        catch (Exception ex) { Debug.WriteLine($"WebView2 초기화 실패: {ex}"); _ = RecoverWebViewAsync(); }
-    }
-
-    private void OnWebViewProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs e) { _isWebViewReady = false; _ = RecoverWebViewAsync(); }
-
-    private void OnWebViewNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
-    {
-        if (!e.IsSuccess) { _isWebViewReady = false; _ = RecoverWebViewAsync(); return; }
-        _isWebViewReady = true;
-        SendUIRefresh();
-        if (!_startupUpdateChecked) { _startupUpdateChecked = true; TriggerGitHubUpdateCheck(2500); }
-    }
-
-    private void TriggerGitHubUpdateCheck(int initialDelayMs = 0)
-    {
-        if (_closing || IsDisposed || Interlocked.CompareExchange(ref _updateCheckBusy, 1, 0) != 0) return;
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (initialDelayMs > 0) await Task.Delay(initialDelayMs, _monitoringCts.Token);
-                var res = await _updateService.CheckForUpdateAsync(_monitoringCts.Token);
-                if (_closing || IsDisposed) return;
-
-                string releaseUrl = string.IsNullOrWhiteSpace(res.ReleasePageUrl)
-                    ? "https://github.com/nlasdnfkl2/OmenMax16_plus/releases" : res.ReleasePageUrl;
-
-                SafeBeginInvoke(() =>
-                {
-                    if (!_closing && !IsDisposed)
-                        PostToWeb(new
-                        {
-                            cmd = "UPDATE_STATUS",
-                            success = res.Success,
-                            hasUpdate = res.HasUpdate,
-                            currentVersion = res.CurrentVersion,
-                            latestVersion = res.LatestVersion,
-                            releaseTitle = res.ReleaseTitle,
-                            releaseNotes = res.ReleaseNotes,
-                            releasePageUrl = releaseUrl,
-                            error = res.ErrorMessage ?? ""
-                        });
-                });
-            }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { AppSettingsStore.Log($"업데이트 확인 실패: {ex.Message}"); }
-            finally { Interlocked.Exchange(ref _updateCheckBusy, 0); }
-        });
-    }
-
-    private async Task RecoverWebViewAsync()
-    {
-        if (_isWebViewRebuilding || _closing || IsDisposed) return;
-        if (_webViewRetryCount >= 3)
-        {
-            AppSettingsStore.Log("WebView2 복구 한도(3회) 초과 — 안전 종료 후 재시작합니다.");
-            _closing = true;
-            SafeBeginInvoke(() => { Application.ExitThread(); Application.Restart(); });
-            return;
+            public string Mode { get; set; } = "BALANCED";
+            public int CpuPl1 { get; set; } = 65;
+            public int CpuPl2 { get; set; } = 115;
+            public int GpuTgp { get; set; } = 115;
+            public string FanMode { get; set; } = "AUTO";
         }
 
-        _isWebViewRebuilding = true;
-        _isWebViewReady = false;
-        _webViewRetryCount++;
-        try
+        private sealed class FanCurvePoint
         {
-            await Task.Delay(2000, _monitoringCts.Token);
-            if (_closing || IsDisposed) return;
+            public int Temp { get; set; }
+            public int Duty { get; set; }
+        }
 
-            await RunStartupGateAsync(_monitoringCts.Token);
-            if (_closing || IsDisposed || _monitoringCts.IsCancellationRequested) return;
+        private sealed class ProcessSnapshotItem
+        {
+            public int Pid { get; set; }
+            public string Name { get; set; } = string.Empty;
+            public double CpuPercent { get; set; }
+            public double MemoryMb { get; set; }
+            public int AffinityMask { get; set; }
+            public string PinnedMode { get; set; } = "NONE";
+            public bool IsSystemProtected { get; set; }
+        }
 
-            Controls.Remove(_webView);
-            _webView.Dispose();
-            _webView = new WebView2 { Dock = DockStyle.Fill };
+        private sealed class UpdateCheckResult
+        {
+            public string CurrentVersion { get; set; } = CurrentAppVersion;
+            public string LatestVersion { get; set; } = CurrentAppVersion;
+            public bool HasUpdate { get; set; }
+            public string ReleaseUrl { get; set; } = GitHubReleasesFallbackUrl;
+            public string ReleaseName { get; set; } = $"v{CurrentAppVersion}";
+            public string PublishedAt { get; set; } = string.Empty;
+            public string ReleaseNotes { get; set; } = string.Empty;
+        }
+
+        #region Win32 P/Invoke
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetProcessAffinityMask(IntPtr hProcess, out UIntPtr lpProcessAffinityMask, out UIntPtr lpSystemAffinityMask);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetProcessAffinityMask(IntPtr hProcess, UIntPtr dwProcessAffinityMask);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetSystemFirmwareTable(uint firmwareTableProviderSignature, uint firmwareTableID, IntPtr pFirmwareTableBuffer, uint bufferSize);
+
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const uint PROCESS_SET_QUOTA = 0x0100;
+        private const uint PROCESS_SET_INFORMATION = 0x0200;
+        private const uint PROCESS_VM_READ = 0x0010;
+        private const uint RSMB_SIGNATURE = 0x52534D42; // 'RSMB'
+        #endregion
+
+        public FormMain()
+        {
+            InitializeComponent();
+            ConfigureForm();
+            InitializeConfigStore();
+            DetectPlatformAndLimits();
+            InitializePerformanceCounters();
+            InitializeTrayIcon();
+        }
+
+        private void ConfigureForm()
+        {
+            Text = $"OMEN MAX 16 PLUS // v{CurrentAppVersion}";
+            Size = new Size(1360, 860);
+            MinimumSize = new Size(1024, 680);
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(11, 13, 18);
+
+            _webView = new WebView2
+            {
+                Dock = DockStyle.Fill,
+                DefaultBackgroundColor = Color.FromArgb(11, 13, 18)
+            };
+
             Controls.Add(_webView);
-            await InitializeWebViewAsync();
+            Load += FormMain_Load;
+            FormClosing += FormMain_FormClosing;
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { AppSettingsStore.Log($"WebView2 복구 중 오류: {ex.Message}"); }
-        finally { _isWebViewRebuilding = false; }
-    }
 
-    private void OnWebViewMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
-    {
-        try
+        private void InitializeConfigStore()
         {
-            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
-            var root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.String)
+            Directory.CreateDirectory(ConfigDirectory);
+
+            _powerPresets = CreateDefaultPowerPresets();
+            _fanCurve = CreateDefaultFanCurve();
+            _quietFanCurve = CreateDefaultQuietFanCurve();
+
+            if (File.Exists(PowerPresetsFilePath))
             {
-                using var inner = JsonDocument.Parse(root.GetString() ?? "{}");
-                ProcessCommand(inner.RootElement);
-            }
-            else ProcessCommand(root);
-        }
-        catch { }
-    }
-
-    private void PostToWeb(object payload)
-    {
-        if (_closing || IsDisposed || !_isWebViewReady) return;
-        try { _webView?.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(payload)); } catch { }
-    }
-
-    private void RequestUiRefreshOnUiThread()
-    {
-        if (_isFormVisible && !_closing && !IsDisposed) SafeBeginInvoke(SendUIRefresh);
-    }
-
-    private bool TryWithWmiLock(int timeoutMs, Action action, CancellationToken ct = default)
-    {
-        bool acquired = false;
-        try
-        {
-            if (ct.IsCancellationRequested) return false;
-            if (ct.CanBeCanceled)
-            {
-                int remaining = Math.Max(0, timeoutMs);
-                while (!acquired && remaining > 0 && !ct.IsCancellationRequested)
+                try
                 {
-                    int waitSlice = Math.Min(50, remaining);
-                    Monitor.TryEnter(_wmiLock, waitSlice, ref acquired);
-                    remaining -= waitSlice;
-                }
-            }
-            else Monitor.TryEnter(_wmiLock, timeoutMs, ref acquired);
-
-            if (!acquired || ct.IsCancellationRequested) return false;
-            action();
-            return true;
-        }
-        finally { if (acquired) Monitor.Exit(_wmiLock); }
-    }
-
-    private static string GetStringProp(JsonElement el, params string[] keys)
-    {
-        if (el.ValueKind != JsonValueKind.Object) return string.Empty;
-        foreach (string k in keys)
-            if (el.TryGetProperty(k, out var p) && p.ValueKind == JsonValueKind.String)
-                return p.GetString() ?? string.Empty;
-        return string.Empty;
-    }
-
-    private static int GetIntProp(JsonElement el, string key, int fallback) =>
-        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(key, out var p) && p.TryGetInt32(out int v) ? v : fallback;
-
-    private static bool GetBoolProp(JsonElement el, string key, bool fallback) =>
-        el.ValueKind == JsonValueKind.Object && el.TryGetProperty(key, out var p) && p.ValueKind is JsonValueKind.True or JsonValueKind.False
-            ? p.GetBoolean() : fallback;
-
-    private static string PayloadString(JsonElement root) => GetStringProp(root, "payload");
-    private static string NormalizeCurveKind(string? kind) => string.Equals(kind, "quiet", StringComparison.OrdinalIgnoreCase) ? "quiet" : "cool";
-
-    private static string NormalizePresetKey(string? raw) => (raw ?? "").Trim().ToLowerInvariant() switch
-    {
-        "efficient" or "eco" => "efficient",
-        "performance" or "max" => "performance",
-        _ => "balanced"
-    };
-
-    private static string GetPresetDisplayLabel(string key) => NormalizePresetKey(key) switch
-    {
-        "efficient" => "ECO",
-        "performance" => "MAX",
-        _ => "BALANCED"
-    };
-
-    private object[] BuildRunningProcessPayloadArray() =>
-        _pCoreAffinity.GetRunningProcessSnapshots()
-            .Select(s => (object)new { name = s.Name, pid = s.Pid, count = s.Count, running = true, coreType = string.IsNullOrWhiteSpace(s.CoreType) ? "All" : s.CoreType, mode = s.Mode })
-            .ToArray();
-
-    private object[] BuildConfiguredRulesPayloadArray() =>
-        _pCoreAffinity.GetConfiguredRules()
-            .Where(r => r.Mode != CoreAssignmentMode.All)
-            .Select(r => (object)new { processName = r.ProcessName + ".exe", mode = PCoreAffinityService.ToWireMode(r.Mode) })
-            .ToArray();
-
-    private void PostPCoreModalState()
-    {
-        _pCoreAffinity.EnforceNow();
-        var runningProcesses = BuildRunningProcessPayloadArray();
-        var rules = BuildConfiguredRulesPayloadArray();
-        PostToWeb(new
-        {
-            cmd = "OPEN_PCORE_MODAL",
-            runningProcesses,
-            processes = runningProcesses,
-            rules,
-            pCoreCount = _pCoreAffinity.PCoreCount,
-            eCoreCount = _pCoreAffinity.ECoreCount,
-            totalLogicalCores = _pCoreAffinity.TotalLogicalCores,
-            topologyLabel = _pCoreAffinity.TopologyLabel,
-            activePids = _pCoreAffinity.ActiveAppliedPids
-        });
-    }
-
-    private void ProcessCommand(JsonElement root)
-    {
-        switch (GetStringProp(root, "cmd"))
-        {
-            case "RESIZE_WINDOW": HandleResizeWindowRequest(root); break;
-            case "DRAG_WINDOW": DragWindow(Handle); break;
-            case "CLOSE_WINDOW": if (!_isPinnedOpen) Hide(); break;
-            case "TOGGLE_HUD": ToggleOverlay(ref _hud, () => new FormGameHud(this, _isDarkTheme)); break;
-            case "TOGGLE_MEDIA_HUD": ToggleOverlay(ref _mediaHud, () => new FormMediaHud(_isDarkTheme)); break;
-            case "SET_PIN_STATE":
-                _isPinnedOpen = root.TryGetProperty("payload", out var pinPayload) && pinPayload.ValueKind is JsonValueKind.True or JsonValueKind.False
-                    ? pinPayload.GetBoolean() : GetBoolProp(root, "pinned", !_isPinnedOpen);
-                TopMost = _isPinnedOpen;
-                SendUIRefresh();
-                break;
-            case "SET_THEME":
-                _isDarkTheme = GetBoolProp(root, "isDark", false);
-                if (_webView is { IsDisposed: false })
-                    _webView.DefaultBackgroundColor = _isDarkTheme ? Color.FromArgb(18, 20, 28) : Color.FromArgb(246, 247, 251);
-                _hud?.SetDarkTheme(_isDarkTheme);
-                _mediaHud?.SetDarkTheme(_isDarkTheme);
-                _presetToast?.SetDarkTheme(_isDarkTheme);
-                break;
-            case "CHECK_UPDATE": TriggerGitHubUpdateCheck(); break;
-            case "OPEN_UPDATE_URL":
-                string targetUrl = PayloadString(root);
-                if (!targetUrl.StartsWith("https://github.com/nlasdnfkl2/OmenMax16_plus", StringComparison.OrdinalIgnoreCase))
-                    targetUrl = "https://github.com/nlasdnfkl2/OmenMax16_plus/releases";
-                GitHubUpdateService.OpenReleasePage(targetUrl);
-                break;
-            case "GET_PCORE_STATUS": PostPCoreModalState(); break;
-            case "REMOVE_PCORE_PROCESS":
-            case "DELETE_PCORE_PROCESS":
-                string removeProcName = "";
-                if (root.TryGetProperty("payload", out var remProp))
-                {
-                    removeProcName = remProp.ValueKind == JsonValueKind.Object
-                        ? GetStringProp(remProp, "processName", "name", "process")
-                        : (remProp.GetString() ?? "");
-                }
-                if (string.IsNullOrEmpty(removeProcName)) removeProcName = GetStringProp(root, "processName", "name", "process");
-                if (!string.IsNullOrWhiteSpace(PCoreAffinityService.NormalizeProcessName(removeProcName)))
-                {
-                    _pCoreAffinity.RemoveProcessRule(removeProcName);
-                    PersistSettings();
-                    PostPCoreModalState();
-                    SendUIRefresh();
-                }
-                break;
-            case "SET_PROCESS_AFFINITY":
-                string procName = "", wireMode = "all";
-                if (root.TryGetProperty("payload", out var affProp))
-                {
-                    if (affProp.ValueKind == JsonValueKind.Object)
+                    string json = File.ReadAllText(PowerPresetsFilePath, Encoding.UTF8);
+                    var loaded = JsonSerializer.Deserialize<Dictionary<string, PowerPresetConfig>>(json);
+                    if (loaded != null && loaded.Count > 0)
                     {
-                        procName = GetStringProp(affProp, "processName", "name", "process");
-                        string m = GetStringProp(affProp, "mode");
-                        if (!string.IsNullOrEmpty(m)) wireMode = m;
+                        foreach (var kv in loaded)
+                        {
+                            if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null)
+                            {
+                                _powerPresets[kv.Key.ToUpperInvariant()] = SanitizePreset(kv.Value);
+                            }
+                        }
                     }
-                    else if (affProp.ValueKind == JsonValueKind.String) procName = affProp.GetString() ?? "";
                 }
-                if (string.IsNullOrEmpty(procName)) procName = GetStringProp(root, "processName", "name", "process");
-                if (_pCoreAffinity.SetProcessMode(procName, wireMode))
+                catch (Exception ex)
                 {
-                    PersistSettings();
-                    PostPCoreModalState();
-                    SendUIRefresh();
+                    AppendLog($"[WARN] power-presets.json 로드 실패, 기본값 사용: {ex.Message}");
                 }
-                break;
-            case "SET_PCORE_PROCESSES":
-                if (root.TryGetProperty("payload", out var pcProp) && pcProp.ValueKind == JsonValueKind.Object
-                    && pcProp.TryGetProperty("processes", out var arrProp) && arrProp.ValueKind == JsonValueKind.Array)
-                {
-                    var nextRules = new List<ProcessRuleEntry>();
-                    foreach (var item in arrProp.EnumerateArray())
-                    {
-                        string rawName = item.ValueKind == JsonValueKind.String ? (item.GetString() ?? "") : GetStringProp(item, "processName", "name");
-                        string rawMode = item.ValueKind == JsonValueKind.String ? "p" : GetStringProp(item, "mode");
-                        string norm = PCoreAffinityService.NormalizeProcessName(rawName);
-                        var parsedMode = PCoreAffinityService.ParseWireMode(string.IsNullOrEmpty(rawMode) ? "p" : rawMode);
-                        if (!string.IsNullOrEmpty(norm) && parsedMode != CoreAssignmentMode.All)
-                            nextRules.Add(new ProcessRuleEntry(norm, parsedMode));
-                    }
-                    _pCoreAffinity.SetProcessRules(nextRules);
-                    _pCoreAffinity.EnforceNow();
-                    PersistSettings();
-                    PostPCoreModalState();
-                    SendUIRefresh();
-                }
-                break;
-            case "SAVE_INITIAL_SETUP":
-                if (root.TryGetProperty("payload", out var setupProp) && setupProp.ValueKind == JsonValueKind.Object)
-                {
-                    ApplyCpuInputs(setupProp, "tppAutoBalance");
-                    _tpp250AutoBalance = GetBoolProp(setupProp, "tppAutoBalance", GetBoolProp(setupProp, "tpp250AutoBalance", _tpp250AutoBalance));
-                    string presetName = GetStringProp(setupProp, "presetName");
-                    if (string.IsNullOrEmpty(presetName)) presetName = "균형 게임";
-                    bool gpuCtgp = GetBoolProp(setupProp, "gpuCtgp", _gpuCtgp);
-                    bool gpuDb = GetBoolProp(setupProp, "gpuDynamicBoost", _gpuDynamicBoost);
-                    _isInitialSetupRequired = false;
-
-                    lock (_settingsLock) { _settings.InitialSetupCompleted = true; _settings.InitialPresetName = presetName; }
-                    FirstRunSetupService.MarkSetupCompleted(presetName);
-                    UpdateActivePresetSlot(gpuCtgpOverride: gpuCtgp, gpuDbOverride: gpuDb);
-                    PersistSettings();
-                    ApplyCpuTuningAsync(gpuHeavy: false);
-                    if (_gpuPresent) HandleSetGpuPower(gpuCtgp, gpuDb, _gpuDState);
-                    SendUIRefresh();
-                }
-                break;
-            case "OPEN_CPU_POWER":
-            case "OPEN_CPU_UV":
-                PostToWeb(new
-                {
-                    cmd = "OPEN_CPU_POWER_MODAL",
-                    cpuVendor = _platform.PlatformKey,
-                    activePreset = _activePresetKey,
-                    activePresetLabel = GetPresetDisplayLabel(_activePresetKey),
-                    pl1 = _cpuPl1Watts,
-                    pl2 = _cpuPl2Watts,
-                    tau = _cpuTauSeconds,
-                    amdUvOffset = _amdUvOffset,
-                    tpp250AutoBalance = _tpp250AutoBalance,
-                    tppCpuWatts = _tppCpuSimultaneousWatts,
-                    cpuMinWatts = _platform.CpuProfile.MinWatts,
-                    cpuMaxPl1Watts = _platform.CpuProfile.MaxPl1Watts,
-                    cpuMaxPl2Watts = _platform.CpuProfile.MaxPl2Watts,
-                    tppCpuMinWatts = _platform.CpuProfile.TppCpuMinWatts,
-                    tppCpuMaxWatts = _platform.EffectiveTppCpuMaxWatts,
-                    maxTppWatts = _platform.MaxTppWatts,
-                    status = _lastCpuTuningStatus
-                });
-                break;
-            case "SAVE_CPU_POWER":
-            case "SAVE_CPU_UV":
-                if (root.TryGetProperty("payload", out var cpuProp) && cpuProp.ValueKind == JsonValueKind.Object)
-                {
-                    ApplyCpuInputs(cpuProp, "tpp250AutoBalance");
-                    UpdateActivePresetSlot();
-                    PersistSettings();
-                    SendUIRefresh();
-                    ApplyCpuTuningAsync(IsGpuHeavyNow());
-                }
-                break;
-            case "SET_POWER": SelectHardwarePreset(PayloadString(root)); break;
-            case "SET_FAN_MODE":
-                switch (PayloadString(root).ToLowerInvariant())
-                {
-                    case "auto": ApplyPreset(HpOmenFanPreset.Auto); break;
-                    case "quiet": ApplyPreset(HpOmenFanPreset.Quiet); break;
-                    case "cool":
-                    case "custom": ApplyPreset(HpOmenFanPreset.Performance); break;
-                }
-                break;
-            case "OPEN_FAN_CURVE": OpenFanCurve(NormalizeCurveKind(PayloadString(root)), false); break;
-            case "GET_DEFAULT_CURVE": OpenFanCurve(NormalizeCurveKind(PayloadString(root)), true); break;
-            case "OPEN_QUIET_CURVE": OpenFanCurve("quiet", false); break;
-            case "OPEN_COOL_CURVE":
-            case "OPEN_CUSTOM_CURVE": OpenFanCurve("cool", false); break;
-            case "SAVE_FAN_CURVE": SaveFanCurve(root, null); break;
-            case "SAVE_QUIET_CURVE": SaveFanCurve(root, "quiet"); break;
-            case "SAVE_COOL_CURVE":
-            case "SAVE_CUSTOM_CURVE": SaveFanCurve(root, "cool"); break;
-            case "TOGGLE_REFRESH_RATE": ApplyDisplayRefreshRate(GetCurrentDisplayRefreshRate() == 60 ? 240u : 60u); SendUIRefresh(); break;
-            case "TOGGLE_BATTERY_LOCK": ToggleHpBatteryHealthManager(); break;
-            case "SET_GPU_POWER":
-                if (root.TryGetProperty("payload", out var gpProp) && gpProp.ValueKind == JsonValueKind.Object)
-                    HandleSetGpuPower(GetBoolProp(gpProp, "ctgp", false), GetBoolProp(gpProp, "ppab", false), GetIntProp(gpProp, "dstate", 1));
-                break;
-            case "SET_GPU_CLOCK_CAP":
-                if (root.TryGetProperty("payload", out var capProp) && capProp.ValueKind == JsonValueKind.Number && capProp.TryGetInt32(out int cap))
-                    HandleSetGpuClockCap(cap > 0 ? Math.Clamp(cap, 1200, 2800) : null);
-                break;
-            case "SET_GPU_MODE":
-                if (root.TryGetProperty("payload", out var gpuProp) && gpuProp.TryGetInt32(out int watts)) HandleSetGpuMode(watts);
-                break;
-            case "SET_GPU_DYNAMIC_BOOST":
-                if (root.TryGetProperty("payload", out var boostProp) && boostProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                    HandleSetGpuPower(_gpuCtgp, boostProp.GetBoolean(), _gpuDState);
-                break;
-        }
-    }
-
-    private bool IsGpuHeavyNow()
-    {
-        lock (_stateLock)
-        {
-            float thresholdW = _platform.IsAmd ? 45f : 55f;
-            return _gpuActive && ((_lastGpu.PowerWatts ?? 0f) >= thresholdW || (_lastGpu.UsagePercent ?? 0f) >= 40f);
-        }
-    }
-
-    private void ApplyCpuInputs(JsonElement prop, string tppBoolKey)
-    {
-        var prof = _platform.CpuProfile;
-        _cpuPl1Watts = Math.Clamp(GetIntProp(prop, "pl1", _cpuPl1Watts), prof.MinWatts, prof.MaxPl1Watts);
-        _cpuPl2Watts = Math.Clamp(Math.Max(GetIntProp(prop, "pl2", _cpuPl2Watts), _cpuPl1Watts), prof.MinWatts, prof.MaxPl2Watts);
-        _cpuTauSeconds = Math.Clamp(GetIntProp(prop, "tau", _cpuTauSeconds), 1, 56);
-        _amdUvOffset = Math.Clamp(GetIntProp(prop, "amdUvOffset", _amdUvOffset), AppSettings.MinAmdUvOffset, AppSettings.MaxAmdUvOffset);
-        _tpp250AutoBalance = GetBoolProp(prop, tppBoolKey, _tpp250AutoBalance);
-        _tppCpuSimultaneousWatts = Math.Clamp(GetIntProp(prop, "tppCpuWatts", _tppCpuSimultaneousWatts), prof.TppCpuMinWatts, _platform.EffectiveTppCpuMaxWatts);
-    }
-
-    private void ApplyCpuTuningSync(bool gpuHeavy)
-    {
-        if (_platform.IsAmd)
-        {
-            AmdCpuTuningService.ApplyPowerLimits(_cpuPl1Watts, _cpuPl2Watts, gpuHeavy, _tpp250AutoBalance, _tppCpuSimultaneousWatts, _amdUvOffset);
-            _lastCpuTuningStatus = AmdCpuTuningService.StatusMessage;
-        }
-        else
-        {
-            IntelCpuTuningService.ApplyTuning(_cpuPl1Watts, _cpuPl2Watts, _cpuTauSeconds, gpuHeavy, _tpp250AutoBalance, _tppCpuSimultaneousWatts);
-            _lastCpuTuningStatus = IntelCpuTuningService.StatusMessage;
-        }
-        _lastCpuTuneReapplyUtc = DateTime.UtcNow;
-    }
-
-    private void ApplyCpuTuningAsync(bool gpuHeavy) => _ = Task.Run(() => { ApplyCpuTuningSync(gpuHeavy); RequestUiRefreshOnUiThread(); });
-
-    private static void ToggleOverlay<T>(ref T? form, Func<T> factory) where T : Form
-    {
-        if (form is null || form.IsDisposed) { form = factory(); form.Show(); }
-        else { form.Close(); form = null; }
-    }
-
-    internal HudSnapshot GetHudSnapshot() => BuildSnapshot();
-
-    private HudSnapshot BuildSnapshot()
-    {
-        CpuStatus snapCpu; GpuStatus snapGpu; BatteryStatus snapBattery; bool snapGpuActive; HpOmenFanReadings? snapFan; string snapPresetKey;
-        lock (_stateLock)
-        {
-            (snapCpu, snapGpu, snapBattery, snapGpuActive, snapFan, snapPresetKey) =
-                (_lastCpu, _lastGpu, _lastBattery, _gpuActive, _lastFan, _activePresetKey);
-        }
-
-        int? cpuFanPct = snapFan?.CpuLevel, gpuFanPct = snapFan?.GpuLevel;
-        bool cpuMeasured = snapFan?.CpuRpm is >= 0 and <= 20000;
-        bool gpuMeasured = snapFan?.GpuRpm is >= 0 and <= 20000;
-        int? cpuRpmOutput = cpuMeasured ? snapFan!.CpuRpm : (FanRpmEstimator.CalculateRpmFromRawLevel(snapFan?.RawNotebookFanLevel) ?? FanRpmEstimator.CalculateRpm(cpuFanPct));
-        int? gpuRpmOutput = gpuMeasured ? snapFan!.GpuRpm : (FanRpmEstimator.CalculateRpmFromRawLevel(snapFan?.RawNotebookFanLevelGpu) ?? FanRpmEstimator.CalculateRpm(gpuFanPct));
-
-        int currentGpuWatts; string currentGpuStatus;
-        lock (_gpuLimitLock) { currentGpuWatts = _gpuModeWatts; currentGpuStatus = _gpuModeStatus; }
-
-        if (_gpuPresent && !snapGpuActive && (DateTime.UtcNow - _lastGpuEnabledCheckUtc).TotalSeconds >= 10)
-        {
-            _lastGpuEnabledCheckUtc = DateTime.UtcNow;
-            _gpuEnabled = GpuPowerEnforcer.IsGpuEnabled();
-        }
-        else if (snapGpuActive) _gpuEnabled = true;
-
-        return new HudSnapshot(
-            snapCpu.UsagePercent ?? 0, FpsMonitorService.CurrentFps, snapCpu.TemperatureCelsius ?? 0,
-            (snapCpu.ClockMHz ?? 0) / 1000f, snapCpu.PowerWatts ?? 0, snapCpu.VoltageVolts,
-            snapGpuActive, snapGpuActive ? snapGpu.UsagePercent ?? 0 : 0, snapGpuActive ? snapGpu.TemperatureCelsius ?? 0 : 0,
-            snapGpuActive ? (snapGpu.CoreClockMHz ?? 0) / 1000f : 0, snapGpuActive ? snapGpu.PowerWatts ?? 0 : 0,
-            cpuRpmOutput, gpuRpmOutput, !cpuMeasured && cpuRpmOutput.HasValue, !gpuMeasured && gpuRpmOutput.HasValue,
-            cpuFanPct, gpuFanPct, Math.Clamp(snapBattery.ChargePercent ?? 0, 0, 100),
-            ReadBatteryWatts(snapBattery) ?? 0f, snapBattery.IsCharging, GetPresetDisplayLabel(snapPresetKey), GetCurrentDisplayRefreshRate(),
-            _gpuPresent, _gpuEnabled, currentGpuStatus, currentGpuWatts);
-    }
-
-    private void HandleSetGpuMode(int watts)
-    {
-        UpdateActivePresetSlot(gpuEnabledOverride: watts >= 0);
-        PersistSettings();
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (_closing || _monitoringCts.IsCancellationRequested) return;
-                if (watts < 0)
-                {
-                    if (GpuPowerEnforcer.SetDiscreteGpuState(false, out _)) _gpuEnabled = false;
-                    _lastGpuEnabledCheckUtc = DateTime.UtcNow;
-                    lock (_gpuLimitLock) { _gpuModeWatts = -1; _gpuModeStatus = "GPU 비활성화됨 (OFF)"; }
-                    RequestUiRefreshOnUiThread();
-                    return;
-                }
-
-                if (!_gpuEnabled && !GpuPowerEnforcer.IsGpuEnabled())
-                {
-                    lock (_gpuLimitLock) { _gpuModeStatus = "GPU 재활성화 중..."; }
-                    RequestUiRefreshOnUiThread();
-                    if (GpuPowerEnforcer.SetDiscreteGpuState(true, out _)) _gpuEnabled = true;
-                    _lastGpuEnabledCheckUtc = DateTime.UtcNow;
-                    await Task.Delay(1500, _monitoringCts.Token);
-                }
-
-                lock (_gpuLimitLock) { _gpuModeWatts = watts; _gpuModeStatus = _gpuActive ? "명령 준비 중" : "GPU 대기 중 · 활성화 시 적용됨"; }
-                QueueGpuLimitIfAwake();
-                RequestUiRefreshOnUiThread();
-            }
-            catch (OperationCanceledException) { }
-        });
-    }
-
-    private void HandleSetGpuClockCap(int? mhz)
-    {
-        lock (_gpuLimitLock)
-        {
-            _gpuClockCapMhz = mhz;
-            if (mhz is null) _gpuClockCapAppliedMhz = null;
-            if (_gpuModeWatts < 0) _gpuModeWatts = _platform.CalculateGpuTargetWatts(_gpuCtgp, _gpuDynamicBoost);
-            _clockCapFailCount = 0;
-            _gpuModeStatus = "적용 중...";
-        }
-        UpdateActivePresetSlot(gpuClockCapOverride: mhz ?? 0);
-        PersistSettings();
-        RequestUiRefreshOnUiThread();
-
-        _ = Task.Run(() =>
-        {
-            if (_closing || _monitoringCts.IsCancellationRequested) return;
-            bool ok = _powerLimitService.SetGpuClockCap(mhz, out string msg);
-            lock (_gpuLimitLock)
-            {
-                if (ok) { _gpuClockCapAppliedMhz = mhz; _gpuModeStatus = $"{msg} (적용 완료)"; }
-                else { _gpuModeStatus = $"적용 실패: {msg}"; }
-            }
-            RequestUiRefreshOnUiThread();
-        });
-    }
-
-    private static void SyncAffinityRulesToSettings(AppSettings target, IReadOnlyList<ProcessRuleEntry> rules)
-    {
-        target.ApplyFromServiceRules(rules.Where(r => r.Mode != CoreAssignmentMode.All && !string.IsNullOrWhiteSpace(r.ProcessName)).ToList());
-        if (LegacyPCoreListProp?.GetValue(target) is IList<string> legacyList) legacyList.Clear();
-    }
-
-    private static string PowerPresetsFilePath => Path.Combine(CurveDir, "power-presets.json");
-
-    private HardwarePresetConfig CreateDefaultPresetConfig(string key, AppSettings? legacySeed = null)
-    {
-        var prof = _platform.CpuProfile;
-        string norm = NormalizePresetKey(key);
-
-        if (norm == "efficient")
-        {
-            int ecoPl1 = Math.Clamp(_platform.IsAmd ? 25 : 45, prof.MinWatts, prof.MaxPl1Watts);
-            int ecoPl2 = Math.Clamp(_platform.IsAmd ? 35 : 65, ecoPl1, prof.MaxPl2Watts);
-            int ecoTpp = Math.Clamp(_platform.IsAmd ? 40 : 75, prof.TppCpuMinWatts, _platform.EffectiveTppCpuMaxWatts);
-            return new HardwarePresetConfig
-            {
-                CpuPl1Watts = ecoPl1,
-                CpuPl2Watts = ecoPl2,
-                CpuTauSeconds = 16,
-                AmdUvOffset = legacySeed?.AmdUvOffset ?? 0,
-                TppAutoBalance = false,
-                TppCpuWatts = ecoTpp,
-                GpuCtgp = false,
-                GpuDynamicBoost = false,
-                GpuClockCapMhz = 1850,
-                GpuEnabled = true
-            };
-        }
-
-        if (norm == "performance")
-        {
-            int maxPl1 = Math.Clamp(_platform.IsAmd ? prof.MaxPl1Watts : Math.Min(135, prof.MaxPl1Watts), prof.MinWatts, prof.MaxPl1Watts);
-            int maxPl2 = Math.Clamp(prof.MaxPl2Watts, maxPl1, prof.MaxPl2Watts);
-            return new HardwarePresetConfig
-            {
-                CpuPl1Watts = maxPl1,
-                CpuPl2Watts = maxPl2,
-                CpuTauSeconds = 56,
-                AmdUvOffset = legacySeed?.AmdUvOffset ?? 0,
-                TppAutoBalance = true,
-                TppCpuWatts = _platform.EffectiveTppCpuMaxWatts,
-                GpuCtgp = true,
-                GpuDynamicBoost = true,
-                GpuClockCapMhz = 0,
-                GpuEnabled = true
-            };
-        }
-
-        int balPl1 = Math.Clamp(legacySeed?.CpuPl1Watts ?? prof.DefaultPl1Watts, prof.MinWatts, prof.MaxPl1Watts);
-        int balPl2 = Math.Clamp(legacySeed?.CpuPl2Watts ?? prof.DefaultPl2Watts, balPl1, prof.MaxPl2Watts);
-        int balTpp = Math.Clamp(legacySeed?.TppCpuSimultaneousWatts ?? prof.DefaultTppCpuWatts, prof.TppCpuMinWatts, _platform.EffectiveTppCpuMaxWatts);
-        return new HardwarePresetConfig
-        {
-            CpuPl1Watts = balPl1,
-            CpuPl2Watts = balPl2,
-            CpuTauSeconds = Math.Clamp(legacySeed?.CpuTauSeconds ?? prof.DefaultTauSeconds, 1, 56),
-            AmdUvOffset = Math.Clamp(legacySeed?.AmdUvOffset ?? 0, AppSettings.MinAmdUvOffset, AppSettings.MaxAmdUvOffset),
-            TppAutoBalance = legacySeed?.Tpp250AutoBalance ?? true,
-            TppCpuWatts = balTpp,
-            GpuCtgp = legacySeed?.GpuCtgpEnabled ?? true,
-            GpuDynamicBoost = legacySeed?.GpuDynamicBoostEnabled ?? true,
-            GpuClockCapMhz = Math.Max(0, legacySeed?.GpuClockCapMhz ?? 0),
-            GpuEnabled = true
-        };
-    }
-
-    private void NormalizePresetConfig(HardwarePresetConfig cfg, string fallbackKey)
-    {
-        var def = CreateDefaultPresetConfig(fallbackKey);
-        var prof = _platform.CpuProfile;
-        if (cfg.CpuPl1Watts <= 0 && cfg.CpuPl2Watts <= 0)
-        {
-            cfg.CpuPl1Watts = def.CpuPl1Watts; cfg.CpuPl2Watts = def.CpuPl2Watts; cfg.CpuTauSeconds = def.CpuTauSeconds;
-            cfg.AmdUvOffset = def.AmdUvOffset; cfg.TppAutoBalance = def.TppAutoBalance; cfg.TppCpuWatts = def.TppCpuWatts;
-            cfg.GpuCtgp = def.GpuCtgp; cfg.GpuDynamicBoost = def.GpuDynamicBoost; cfg.GpuClockCapMhz = def.GpuClockCapMhz;
-            cfg.GpuEnabled = def.GpuEnabled;
-            return;
-        }
-        cfg.CpuPl1Watts = Math.Clamp(cfg.CpuPl1Watts, prof.MinWatts, prof.MaxPl1Watts);
-        cfg.CpuPl2Watts = Math.Clamp(Math.Max(cfg.CpuPl2Watts, cfg.CpuPl1Watts), cfg.CpuPl1Watts, prof.MaxPl2Watts);
-        cfg.CpuTauSeconds = Math.Clamp(cfg.CpuTauSeconds > 0 ? cfg.CpuTauSeconds : def.CpuTauSeconds, 1, 56);
-        cfg.AmdUvOffset = Math.Clamp(cfg.AmdUvOffset, AppSettings.MinAmdUvOffset, AppSettings.MaxAmdUvOffset);
-        cfg.TppCpuWatts = Math.Clamp(cfg.TppCpuWatts > 0 ? cfg.TppCpuWatts : def.TppCpuWatts, prof.TppCpuMinWatts, _platform.EffectiveTppCpuMaxWatts);
-        cfg.GpuClockCapMhz = cfg.GpuClockCapMhz > 0 ? Math.Clamp(cfg.GpuClockCapMhz, 1200, 2800) : 0;
-    }
-
-    private HardwarePresetConfig GetPresetSlotUnsafe(string key) => NormalizePresetKey(key) switch
-    {
-        "efficient" => _powerPresets.Eco,
-        "performance" => _powerPresets.Max,
-        _ => _powerPresets.Balanced
-    };
-
-    private void LoadOrInitPowerPresets(AppSettings legacySeed)
-    {
-        PowerPresetsFile? loaded = null;
-        try { if (File.Exists(PowerPresetsFilePath)) loaded = JsonSerializer.Deserialize<PowerPresetsFile>(File.ReadAllText(PowerPresetsFilePath, Encoding.UTF8)); }
-        catch (Exception ex) { AppSettingsStore.Log($"power-presets.json 로드 실패: {ex.Message}"); }
-
-        lock (_presetLock)
-        {
-            if (loaded == null)
-            {
-                _powerPresets = new PowerPresetsFile
-                {
-                    ActivePreset = "balanced",
-                    Eco = CreateDefaultPresetConfig("efficient", legacySeed),
-                    Balanced = CreateDefaultPresetConfig("balanced", legacySeed),
-                    Max = CreateDefaultPresetConfig("performance", legacySeed)
-                };
             }
             else
             {
-                _powerPresets = loaded;
-                _powerPresets.ActivePreset = NormalizePresetKey(_powerPresets.ActivePreset);
-                _powerPresets.Eco ??= CreateDefaultPresetConfig("efficient", legacySeed);
-                _powerPresets.Balanced ??= CreateDefaultPresetConfig("balanced", legacySeed);
-                _powerPresets.Max ??= CreateDefaultPresetConfig("performance", legacySeed);
-                NormalizePresetConfig(_powerPresets.Eco, "efficient");
-                NormalizePresetConfig(_powerPresets.Balanced, "balanced");
-                NormalizePresetConfig(_powerPresets.Max, "performance");
+                SavePowerPresetsToDisk();
             }
-            _activePresetKey = _powerPresets.ActivePreset;
-        }
-        SavePowerPresets();
-    }
 
-    private void SavePowerPresets()
-    {
-        try
-        {
-            string json;
-            lock (_presetLock) { _powerPresets.ActivePreset = _activePresetKey; json = JsonSerializer.Serialize(_powerPresets, new JsonSerializerOptions { WriteIndented = true }); }
-            Directory.CreateDirectory(CurveDir);
-            string temp = PowerPresetsFilePath + ".tmp";
-            try { File.WriteAllText(temp, json, Encoding.UTF8); File.Move(temp, PowerPresetsFilePath, true); }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
-        }
-        catch (Exception ex) { AppSettingsStore.Log($"power-presets.json 저장 실패: {ex.Message}"); }
-    }
-
-    private void UpdateActivePresetSlot(bool? gpuCtgpOverride = null, bool? gpuDbOverride = null, int? gpuClockCapOverride = null, bool? gpuEnabledOverride = null)
-    {
-        lock (_presetLock)
-        {
-            var slot = GetPresetSlotUnsafe(_activePresetKey);
-            slot.CpuPl1Watts = _cpuPl1Watts; slot.CpuPl2Watts = _cpuPl2Watts; slot.CpuTauSeconds = _cpuTauSeconds;
-            slot.AmdUvOffset = _amdUvOffset; slot.TppAutoBalance = _tpp250AutoBalance; slot.TppCpuWatts = _tppCpuSimultaneousWatts;
-            slot.GpuCtgp = gpuCtgpOverride ?? _gpuCtgp; slot.GpuDynamicBoost = gpuDbOverride ?? _gpuDynamicBoost;
-            slot.GpuClockCapMhz = gpuClockCapOverride ?? (_gpuClockCapMhz ?? 0);
-            slot.GpuEnabled = gpuEnabledOverride ?? (_gpuModeWatts >= 0);
-        }
-        SavePowerPresets();
-    }
-
-    private void SelectHardwarePreset(string rawKey)
-    {
-        string targetKey = NormalizePresetKey(rawKey);
-        HardwarePresetConfig target;
-        lock (_presetLock)
-        {
-            _activePresetKey = targetKey;
-            _powerPresets.ActivePreset = targetKey;
-            var src = GetPresetSlotUnsafe(targetKey);
-            target = new HardwarePresetConfig
+            if (File.Exists(FanCurveFilePath))
             {
-                CpuPl1Watts = src.CpuPl1Watts,
-                CpuPl2Watts = src.CpuPl2Watts,
-                CpuTauSeconds = src.CpuTauSeconds,
-                AmdUvOffset = src.AmdUvOffset,
-                TppAutoBalance = src.TppAutoBalance,
-                TppCpuWatts = src.TppCpuWatts,
-                GpuCtgp = src.GpuCtgp,
-                GpuDynamicBoost = src.GpuDynamicBoost,
-                GpuClockCapMhz = src.GpuClockCapMhz,
-                GpuEnabled = src.GpuEnabled
+                try
+                {
+                    string json = File.ReadAllText(FanCurveFilePath, Encoding.UTF8);
+                    var loaded = JsonSerializer.Deserialize<List<FanCurvePoint>>(json);
+                    if (loaded != null && loaded.Count >= 2)
+                    {
+                        _fanCurve = SanitizeFanCurve(loaded);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"[WARN] fan-curve.json 로드 실패, 기본값 사용: {ex.Message}");
+                }
+            }
+            else
+            {
+                SaveFanCurveToDisk(FanCurveFilePath, _fanCurve);
+            }
+
+            if (File.Exists(QuietFanCurveFilePath))
+            {
+                try
+                {
+                    string json = File.ReadAllText(QuietFanCurveFilePath, Encoding.UTF8);
+                    var loaded = JsonSerializer.Deserialize<List<FanCurvePoint>>(json);
+                    if (loaded != null && loaded.Count >= 2)
+                    {
+                        _quietFanCurve = SanitizeFanCurve(loaded);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"[WARN] quiet-fan-curve.json 로드 실패, 기본값 사용: {ex.Message}");
+                }
+            }
+            else
+            {
+                SaveFanCurveToDisk(QuietFanCurveFilePath, _quietFanCurve);
+            }
+
+            if (_powerPresets.TryGetValue("BALANCED", out var bal))
+            {
+                _cpuPl1Watts = bal.CpuPl1;
+                _cpuPl2Watts = bal.CpuPl2;
+                _gpuTgpWatts = bal.GpuTgp;
+                _fanMode = bal.FanMode;
+            }
+        }
+
+        private Dictionary<string, PowerPresetConfig> CreateDefaultPowerPresets()
+        {
+            int ecoPl1 = Clamp(_cpuMinWatts + 10, _cpuMinWatts, _cpuMaxWatts);
+            int ecoPl2 = Clamp(_cpuMinWatts + 25, ecoPl1, _cpuMaxWatts);
+            int ecoGpu = Clamp(_gpuMinWatts + 20, _gpuMinWatts, _gpuMaxWatts);
+
+            int balPl1 = Clamp(65, _cpuMinWatts, _cpuMaxWatts);
+            int balPl2 = Clamp(115, balPl1, _cpuMaxWatts);
+            int balGpu = Clamp(115, _gpuMinWatts, _gpuMaxWatts);
+
+            int maxPl1 = Clamp(_cpuMaxWatts - 15, _cpuMinWatts, _cpuMaxWatts);
+            int maxPl2 = _cpuMaxWatts;
+            int maxGpu = _gpuMaxWatts;
+
+            return new Dictionary<string, PowerPresetConfig>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["ECO"] = new PowerPresetConfig
+                {
+                    Mode = "ECO",
+                    CpuPl1 = ecoPl1,
+                    CpuPl2 = ecoPl2,
+                    GpuTgp = ecoGpu,
+                    FanMode = "QUIET"
+                },
+                ["BALANCED"] = new PowerPresetConfig
+                {
+                    Mode = "BALANCED",
+                    CpuPl1 = balPl1,
+                    CpuPl2 = balPl2,
+                    GpuTgp = balGpu,
+                    FanMode = "AUTO"
+                },
+                ["MAX"] = new PowerPresetConfig
+                {
+                    Mode = "MAX",
+                    CpuPl1 = maxPl1,
+                    CpuPl2 = maxPl2,
+                    GpuTgp = maxGpu,
+                    FanMode = "MAX"
+                }
             };
         }
 
-        lock (_stateLock)
+        private static List<FanCurvePoint> CreateDefaultFanCurve() => new List<FanCurvePoint>
         {
-            _cpuPl1Watts = target.CpuPl1Watts; _cpuPl2Watts = target.CpuPl2Watts; _cpuTauSeconds = target.CpuTauSeconds;
-            _amdUvOffset = target.AmdUvOffset; _tpp250AutoBalance = target.TppAutoBalance; _tppCpuSimultaneousWatts = target.TppCpuWatts;
-        }
-
-        int? nextCap = target.GpuClockCapMhz > 0 ? Math.Clamp(target.GpuClockCapMhz, 1200, 2800) : null;
-        lock (_gpuLimitLock)
-        {
-            _gpuCtgp = target.GpuCtgp; _gpuDynamicBoost = target.GpuDynamicBoost; _gpuClockCapMhz = nextCap;
-            if (nextCap is null) _gpuClockCapAppliedMhz = null;
-            _clockCapFailCount = 0;
-            _gpuModeWatts = target.GpuEnabled ? _platform.CalculateGpuTargetWatts(target.GpuCtgp, target.GpuDynamicBoost) : -1;
-        }
-
-        SavePowerPresets();
-        PersistSettings();
-        SendUIRefresh();
-
-        ApplyCpuTuningAsync(IsGpuHeavyNow());
-        SyncHpOmenPerformanceMode(targetKey);
-
-        if (_gpuPresent)
-        {
-            if (!target.GpuEnabled) HandleSetGpuMode(-1);
-            else { HandleSetGpuPower(target.GpuCtgp, target.GpuDynamicBoost, _gpuDState); HandleSetGpuClockCap(nextCap); }
-        }
-    }
-
-    private void InitPersistedSettings()
-    {
-        bool settingsFileExists = File.Exists(Path.Combine(CurveDir, "settings.json"));
-        AppSettings s = AppSettingsStore.Load();
-        var loadedRules = s.ToServiceRules().Where(r => r.Mode != CoreAssignmentMode.All).ToList();
-        bool hasSavedState = settingsFileExists || s.InitialSetupCompleted || s.LastActiveUtc != DateTime.MinValue;
-        _isInitialSetupRequired = !s.InitialSetupCompleted && FirstRunSetupService.IsSetupRequired();
-
-        s.Normalize();
-        if (hasSavedState) SyncAffinityRulesToSettings(s, loadedRules);
-        s.SessionActive = true;
-        s.LastActiveUtc = DateTime.UtcNow;
-        AppSettingsStore.Save(s);
-        _settings = s;
-
-        LoadOrInitPowerPresets(s);
-        HardwarePresetConfig activeCfg;
-        lock (_presetLock) { activeCfg = GetPresetSlotUnsafe(_activePresetKey); }
-
-        _cpuPl1Watts = activeCfg.CpuPl1Watts; _cpuPl2Watts = activeCfg.CpuPl2Watts; _cpuTauSeconds = activeCfg.CpuTauSeconds;
-        _amdUvOffset = activeCfg.AmdUvOffset; _tpp250AutoBalance = activeCfg.TppAutoBalance; _tppCpuSimultaneousWatts = activeCfg.TppCpuWatts;
-        _gpuClockCapMhz = activeCfg.GpuClockCapMhz > 0 ? activeCfg.GpuClockCapMhz : null;
-        _gpuCtgp = activeCfg.GpuCtgp; _gpuDynamicBoost = activeCfg.GpuDynamicBoost;
-        _gpuModeWatts = activeCfg.GpuEnabled ? _platform.CalculateGpuTargetWatts(_gpuCtgp, _gpuDynamicBoost) : -1;
-
-        ApplyCpuTuningSync(gpuHeavy: false);
-        _sessionTimer = new System.Threading.Timer(_ => { if (!_closing) PersistSettings(); }, null, 30_000, 30_000);
-    }
-
-    private void PersistSettings(bool markCleanExit = false)
-    {
-        lock (_settingsLock)
-        {
-            _settings.CpuPl1Watts = _cpuPl1Watts; _settings.CpuPl2Watts = _cpuPl2Watts; _settings.CpuTauSeconds = _cpuTauSeconds;
-            _settings.AmdUvOffset = _amdUvOffset; _settings.Tpp250AutoBalance = _tpp250AutoBalance; _settings.TppCpuSimultaneousWatts = _tppCpuSimultaneousWatts;
-            _settings.GpuClockCapMhz = _gpuClockCapMhz ?? 0; _settings.GpuCtgpEnabled = _gpuCtgp; _settings.GpuDynamicBoostEnabled = _gpuDynamicBoost;
-            _settings.LastActiveUtc = DateTime.UtcNow; _settings.SessionActive = !markCleanExit;
-            _settings.Normalize();
-            if (_pCoreAffinity != null) SyncAffinityRulesToSettings(_settings, _pCoreAffinity.GetConfiguredRules());
-            AppSettingsStore.Save(_settings);
-        }
-        SavePowerPresets();
-    }
-
-    private void HandleSetGpuPower(bool ctgp, bool ppab, int dstate)
-    {
-        UpdateActivePresetSlot(gpuCtgpOverride: ctgp, gpuDbOverride: ppab);
-        PersistSettings();
-
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                if (_closing || _monitoringCts.IsCancellationRequested) return;
-                if (!_gpuEnabled && !GpuPowerEnforcer.IsGpuEnabled())
-                {
-                    lock (_gpuLimitLock) { _gpuModeStatus = "GPU 재활성화 중..."; }
-                    if (GpuPowerEnforcer.SetDiscreteGpuState(true, out _)) _gpuEnabled = true;
-                    _lastGpuEnabledCheckUtc = DateTime.UtcNow;
-                    await Task.Delay(1500, _monitoringCts.Token);
-                }
-
-                var requested = new GpuPowerMode(ctgp, ppab, (byte)Math.Clamp(dstate, 1, 4), 87);
-                string status = "WMI 응답 지연 (GPU 전력 모드)";
-                bool ok = false;
-                try { TryWithWmiLock(4000, () => ok = _gpuPower.TrySet(requested, out _, out status), _monitoringCts.Token); }
-                catch (Exception ex) { status = $"GPU 전력 모드 오류: {ex.Message}"; }
-
-                lock (_gpuLimitLock)
-                {
-                    if (ok)
-                    {
-                        _gpuCtgp = requested.Ctgp; _gpuDynamicBoost = requested.Ppab; _gpuDState = requested.DState;
-                        _gpuModeWatts = _platform.CalculateGpuTargetWatts(_gpuCtgp, _gpuDynamicBoost);
-                    }
-                    else if (_gpuModeWatts < 0) _gpuModeWatts = _platform.GpuProfile.BaseNoCtgpWatts;
-                    _gpuModeStatus = status;
-                }
-                UpdateActivePresetSlot(gpuCtgpOverride: _gpuCtgp, gpuDbOverride: _gpuDynamicBoost);
-                PersistSettings();
-                RequestUiRefreshOnUiThread();
-            }
-            catch (OperationCanceledException) { }
-        });
-    }
-
-    private void SyncEcFanStateCore()
-    {
-        if (!_fanSupported || _closing) return;
-
-        bool isAutoMode;
-        lock (_stateLock)
-        {
-            _lastFanApplyUtc = DateTime.MinValue;
-            _lastFanKeepAliveUtc = DateTime.MinValue;
-            isAutoMode = !_coolMode && !_quietMode;
-        }
-
-        if (isAutoMode)
-        {
-            if (_fanController.TrySetAuto(out string autoErr))
-            {
-                lock (_stateLock)
-                {
-                    _lastCpuFanRequest = null;
-                    _lastGpuFanRequest = null;
-                    _fanOverrideApplied = false;
-                    if (_fanError.StartsWith("팬 ") || _fanError.StartsWith("AUTO") || _fanError.StartsWith("WMI AUTO"))
-                        _fanError = "";
-                }
-            }
-            else if (!string.IsNullOrEmpty(autoErr))
-            {
-                lock (_stateLock) { _fanError = $"AUTO 팬 전환 실패: {autoErr}"; }
-            }
-
-            _lastEcUnlockPulseUtc = DateTime.UtcNow;
-            ApplyBiosThermalPolicyCore();
-            return;
-        }
-
-        CpuStatus snapCpu; GpuStatus snapGpu;
-        lock (_stateLock) { (snapCpu, snapGpu) = (_lastCpu, _lastGpu); }
-        if (!snapCpu.TemperatureCelsius.HasValue && !snapGpu.TemperatureCelsius.HasValue) snapCpu = new CpuStatus { TemperatureCelsius = 45f };
-
-        string err = ""; HpOmenFanReadings? readings = null;
-        ReapplyFanControlIfNeeded(snapCpu, snapGpu, ref err, ref readings);
-        lock (_stateLock)
-        {
-            if (readings != null) _lastFan = readings;
-            if (!string.IsNullOrEmpty(err)) _fanError = err;
-            else if (_fanError.StartsWith("AUTO") || _fanError.StartsWith("WMI AUTO")) _fanError = "";
-        }
-        _lastEcUnlockPulseUtc = DateTime.UtcNow;
-        ApplyBiosThermalPolicyCore();
-    }
-
-    private async Task HardwareMonitoringLoop(CancellationToken ct)
-    {
-        try { _hwMonitor ??= new HardwareCombinedMonitoringService(); _battery ??= new BatteryMonitoringService(); }
-        catch (Exception ex) { Debug.WriteLine($"센서 초기화 실패: {ex}"); }
-
-        try { if (_battery != null) { var initBat = _battery.ReadStatus(); lock (_stateLock) { _lastBattery = initBat; } } } catch { }
-
-        try
-        {
-            if (ct.IsCancellationRequested) return;
-            if (_gpuModeWatts < 0 && _gpuPresent && _gpuEnabled)
-            {
-                if (GpuPowerEnforcer.SetDiscreteGpuState(false, out _)) _gpuEnabled = false;
-                _lastGpuEnabledCheckUtc = DateTime.UtcNow;
-                lock (_gpuLimitLock) { _gpuModeStatus = "GPU 비활성화됨 (OFF)"; }
-            }
-            else if (_gpuPower.TryGet(out GpuPowerMode cur, out _))
-            {
-                var desiredMode = new GpuPowerMode(_gpuCtgp, _gpuDynamicBoost, 1, 87);
-                if (cur.Ctgp != desiredMode.Ctgp || cur.Ppab != desiredMode.Ppab)
-                {
-                    _ = _gpuPower.TrySet(desiredMode, out var rb, out _);
-                    if (rb.HasValue) cur = rb.Value;
-                }
-                lock (_gpuLimitLock)
-                {
-                    _gpuCtgp = cur.Ctgp; _gpuDynamicBoost = cur.Ppab; _gpuDState = cur.DState;
-                    _gpuModeWatts = _platform.CalculateGpuTargetWatts(_gpuCtgp, _gpuDynamicBoost);
-                }
-            }
-        }
-        catch { }
-
-        PerformHardwarePolling(ct);
-        if (!_initialEcFanSynced && _fanSupported && !ct.IsCancellationRequested && !_closing && TryWithWmiLock(3000, SyncEcFanStateCore, ct))
-            _initialEcFanSynced = true;
-
-        while (!ct.IsCancellationRequested && !_closing)
-        {
-            try
-            {
-                PerformHardwarePolling(ct);
-                if (ct.IsCancellationRequested || _closing) break;
-
-                float cpuW, cpuUsage, cpuTemp, gpuW, gpuUsage; bool isGpuActive, isAcOnline; int? measuredPl1; string curPresetKey;
-                lock (_stateLock)
-                {
-                    (cpuW, cpuUsage, cpuTemp, isGpuActive, gpuW, gpuUsage, measuredPl1, isAcOnline, curPresetKey) =
-                        (_lastCpu.PowerWatts ?? 0f, _lastCpu.UsagePercent ?? 0f, _lastCpu.TemperatureCelsius ?? 0f,
-                         _gpuActive, _lastGpu.PowerWatts ?? 0f, _lastGpu.UsagePercent ?? 0f,
-                         (int?)_lastCpu.Pl1LimitWatts, _lastBattery.IsAcConnected, _activePresetKey);
-                }
-
-                bool peciClamped = isAcOnline && curPresetKey != "efficient" && _cpuPl1Watts >= 55
-                    && cpuUsage >= 65f && cpuW is >= 15f and <= 42f && cpuTemp < 85f && (!isGpuActive || gpuW < 25f);
-                _autoModeLowPowerSamples = peciClamped ? _autoModeLowPowerSamples + 1 : 0;
-
-                bool pl1ResetByEc = (measuredPl1 is > 0 and < 45 && _cpuPl1Watts >= 45)
-                    || (_autoModeLowPowerSamples >= 3 && (DateTime.UtcNow - _lastEcUnlockPulseUtc).TotalSeconds >= 10);
-
-                if (pl1ResetByEc)
-                {
-                    bool isAutoNow;
-                    lock (_stateLock) { isAutoNow = !_coolMode && !_quietMode; }
-                    if (!isAutoNow && _fanSupported)
-                        TryWithWmiLock(1200, SyncEcFanStateCore, ct);
-                    else
-                        TryWithWmiLock(500, () => ApplyBiosThermalPolicyCore(), ct);
-
-                    // 팬은 시스템에 맡기되 CPU/전력 제한은 즉시 재적용
-                    ApplyCpuTuningSync(IsGpuHeavyNow());
-                }
-                else
-                {
-                    if ((DateTime.UtcNow - _lastBiosThermalKeepAliveUtc).TotalSeconds >= 25)
-                        TryWithWmiLock(500, () => ApplyBiosThermalPolicyCore(), ct);
-                    if ((DateTime.UtcNow - _lastCpuTuneReapplyUtc).TotalSeconds >= 5)
-                        ApplyCpuTuningSync(IsGpuHeavyNow());
-                }
-
-                if (_platform.IsAmd)
-                {
-                    AmdCpuTuningService.CheckAndMaintain(cpuW, isGpuActive, gpuW, gpuUsage, _tpp250AutoBalance, _tppCpuSimultaneousWatts);
-                    _lastCpuTuningStatus = AmdCpuTuningService.StatusMessage;
-                }
-                else
-                {
-                    IntelCpuTuningService.CheckAndMaintain(cpuW, isGpuActive, gpuW, gpuUsage, _tpp250AutoBalance, _tppCpuSimultaneousWatts);
-                    _lastCpuTuningStatus = IntelCpuTuningService.StatusMessage;
-                }
-
-                FpsMonitorService.Tick();
-                _pCoreAffinity?.EnforceNow();
-                if (isGpuActive) QueueGpuLimitIfAwake();
-                RequestUiRefreshOnUiThread();
-            }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex) { Debug.WriteLine($"루프 오류: {ex}"); }
-
-            try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { break; }
-        }
-    }
-
-    private void PerformHardwarePolling(CancellationToken ct = default)
-    {
-        if (ct.IsCancellationRequested || _closing) return;
-        BatteryStatus newBattery = _lastBattery;
-        try { if (_battery != null) newBattery = _battery.ReadStatus(); } catch { }
-
-        bool d0 = PassiveNvidiaGpuPowerState.IsD0();
-        _gpuD0Samples = d0 ? Math.Min(_gpuD0Samples + 1, 2) : 0;
-        bool shouldMonitorGpu = _gpuD0Samples >= 2 && d0;
-
-        CpuStatus newCpu = _lastCpu; GpuStatus newGpu = new(); bool newGpuActive = false;
-        if (_hwMonitor != null)
-        {
-            var (c, g) = _hwMonitor.ReadStatus(shouldMonitorGpu);
-            if (string.IsNullOrWhiteSpace(c.Name) || c.Name == Environment.MachineName) c.Name = _platform.CpuFullName;
-            (c.Pl1LimitWatts, c.Pl2LimitWatts) = _platform.IsAmd ? AmdCpuTuningService.ReadCurrentPowerLimits() : IntelCpuTuningService.ReadCurrentPowerLimits();
-            newCpu = c;
-            if (shouldMonitorGpu && g.IsHardwareAvailable && g.IsDiscrete)
-            {
-                if (string.IsNullOrWhiteSpace(g.Name)) g.Name = _platform.DiscreteGpuFullName;
-                newGpu = g;
-                newGpuActive = true;
-            }
-        }
-
-        HpOmenFanReadings? newFan = null; string currentFanError = "";
-        if (_fanSupported && !ct.IsCancellationRequested && !_closing)
-        {
-            try
-            {
-                if (!TryWithWmiLock(500, () =>
-                {
-                    if (_fanController.TryReadState(out var reading, out var readError)) newFan = reading;
-                    else currentFanError = $"팬 읽기 실패: {readError}";
-                    ReapplyFanControlIfNeeded(newCpu, newGpu, ref currentFanError, ref newFan);
-                }, ct) && !ct.IsCancellationRequested && !_closing)
-                    currentFanError = "WMI 응답 지연 (팬)";
-            }
-            catch (Exception ex) { currentFanError = $"WMI 오류: {ex.Message}"; }
-        }
-
-        lock (_stateLock)
-        {
-            _lastCpu = newCpu; _lastBattery = newBattery; _gpuActive = newGpuActive; _lastGpu = newGpu;
-            if (newFan != null) _lastFan = newFan;
-            if (!string.IsNullOrEmpty(currentFanError)) _fanError = currentFanError;
-            else if (_fanError == "WMI 응답 지연 (팬)" || _fanError.StartsWith("팬 읽기 실패")) _fanError = "";
-        }
-
-        if (!newGpuActive)
-        {
-            lock (_gpuLimitLock)
-            {
-                _gpuClockCapAppliedMhz = null; _clockCapFailCount = 0;
-                if (!_gpuModeStatus.Contains("적용 완료") && !_gpuModeStatus.Contains("비활성화됨") && !_gpuModeStatus.Contains("재활성화")
-                    && !_gpuModeStatus.Contains("적용 중") && !_gpuModeStatus.Contains("실패"))
-                    _gpuModeStatus = "GPU 대기 중 · 활성화 시 적용됨";
-            }
-        }
-    }
-
-    private void SendUIRefresh()
-    {
-        if (_closing || IsDisposed || !_isWebViewReady || !_isFormVisible || Interlocked.CompareExchange(ref _uiRefreshBusy, 1, 0) != 0) return;
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                if (_closing || _monitoringCts.IsCancellationRequested) return;
-                object payload = BuildUiPayload();
-                SafeBeginInvoke(() => { if (!_closing && !IsDisposed) PostToWeb(payload); });
-            }
-            catch (Exception ex) { AppSettingsStore.Log($"UI 갱신 페이로드 생성 실패: {ex.Message}"); }
-            finally { Interlocked.Exchange(ref _uiRefreshBusy, 0); }
-        });
-    }
-
-    private string FormatPresetSummary(HardwarePresetConfig cfg)
-    {
-        string gpuPart = !cfg.GpuEnabled ? "GPU OFF"
-            : (cfg.GpuClockCapMhz > 0 ? $"GPU ≤{cfg.GpuClockCapMhz}MHz" : $"GPU {(_platform.CalculateGpuTargetWatts(cfg.GpuCtgp, cfg.GpuDynamicBoost))}W");
-        return $"CPU {cfg.CpuPl1Watts}/{cfg.CpuPl2Watts}W · {gpuPart}";
-    }
-
-    private object BuildUiPayload()
-    {
-        HudSnapshot snap = BuildSnapshot();
-        string snapFanError, cpuSensorName, gpuSensorName; bool snapCoolMode, snapQuietMode;
-        lock (_stateLock) { (snapFanError, snapCoolMode, snapQuietMode, cpuSensorName, gpuSensorName) = (_fanError, _coolMode, _quietMode, _lastCpu.Name, _lastGpu.Name); }
-
-        bool snapGpuBoost, snapGpuCtgp; byte snapGpuDState; int snapClockCap, snapClockCapApplied;
-        lock (_gpuLimitLock) { (snapGpuBoost, snapGpuCtgp, snapGpuDState, snapClockCap, snapClockCapApplied) = (_gpuDynamicBoost, _gpuCtgp, _gpuDState, _gpuClockCapMhz ?? 0, _gpuClockCapAppliedMhz ?? 0); }
-
-        string activePresetKey, ecoSummary, balSummary, maxSummary;
-        lock (_presetLock)
-        {
-            activePresetKey = _activePresetKey;
-            ecoSummary = FormatPresetSummary(_powerPresets.Eco);
-            balSummary = FormatPresetSummary(_powerPresets.Balanced);
-            maxSummary = FormatPresetSummary(_powerPresets.Max);
-        }
-
-        var runningProcesses = _pCoreAffinity != null ? BuildRunningProcessPayloadArray() : Array.Empty<object>();
-        var configuredRules = _pCoreAffinity != null ? BuildConfiguredRulesPayloadArray() : Array.Empty<object>();
-
-        return new
-        {
-            cpu = new
-            {
-                name = (!string.IsNullOrWhiteSpace(cpuSensorName) && cpuSensorName != Environment.MachineName) ? cpuSensorName : _platform.CpuFullName,
-                shortName = _platform.CpuShortName,
-                usage = snap.CpuUsage,
-                fps = snap.CurrentFps,
-                temp = snap.CpuTemp,
-                clock = snap.CpuClockGhz,
-                power = snap.CpuPower,
-                voltage = snap.CpuVoltage
-            },
-            gpu = new
-            {
-                name = !string.IsNullOrWhiteSpace(gpuSensorName) ? gpuSensorName : _platform.DiscreteGpuFullName,
-                shortName = _platform.DiscreteGpuShortName,
-                active = snap.GpuActive,
-                usage = snap.GpuUsage,
-                temp = snap.GpuTemp,
-                clock = snap.GpuClockGhz,
-                power = snap.GpuPower
-            },
-            fan = new { cpuPercent = snap.FanCpuPercent, gpuPercent = snap.FanGpuPercent, cpuRpm = snap.FanCpuRpm, gpuRpm = snap.FanGpuRpm, cpuEstimated = snap.FanCpuEstimated, gpuEstimated = snap.FanGpuEstimated, error = snapFanError },
-            battery = new { percent = snap.BatteryPercent, watts = snap.BatteryWatts, charging = snap.BatteryCharging },
-            ui = new
-            {
-                isPinned = _isPinnedOpen,
-                cpuVendor = _platform.PlatformKey,
-                platformFamily = FormatHeaderTitle(_platform.PlatformFamily),
-                bootstrapStatus = _bootstrapStatus,
-                maxTppWatts = _platform.MaxTppWatts,
-                maxGpuWatts = _platform.GpuProfile.MaxWatts,
-                gpuMinWatts = _platform.GpuProfile.MinWatts,
-                gpuBaseNoCtgpWatts = _platform.GpuProfile.BaseNoCtgpWatts,
-                gpuBaseWatts = _platform.GpuProfile.BaseWatts,
-                gpuDynamicBoostWatts = _platform.GpuProfile.DynamicBoostWatts,
-                cpuMinWatts = _platform.CpuProfile.MinWatts,
-                cpuMaxPl1Watts = _platform.CpuProfile.MaxPl1Watts,
-                cpuMaxPl2Watts = _platform.CpuProfile.MaxPl2Watts,
-                tppCpuMinWatts = _platform.CpuProfile.TppCpuMinWatts,
-                tppCpuMaxWatts = _platform.EffectiveTppCpuMaxWatts,
-                powerProfile = activePresetKey,
-                activePresetLabel = GetPresetDisplayLabel(activePresetKey),
-                presetSummaries = new { efficient = ecoSummary, balanced = balSummary, performance = maxSummary },
-                fanMode = snapCoolMode ? "custom" : (snapQuietMode ? "quiet" : "auto"),
-                refreshRate = snap.RefreshRateHz,
-                gpuClockCap = snapClockCap,
-                gpuClockCapApplied = snapClockCapApplied,
-                isLocked = _isBatteryLimitActive,
-                gpuModeStatus = snap.GpuModeStatus,
-                gpuRequestedWatts = snap.GpuRequestedWatts,
-                gpuDynamicBoost = snapGpuBoost,
-                gpuCtgp = snapGpuCtgp,
-                gpuDState = (int)snapGpuDState,
-                isGpuEnabled = snap.GpuEnabled,
-                isGpuPresent = snap.GpuPresent,
-                cpuPl1Watts = _cpuPl1Watts,
-                cpuPl2Watts = _cpuPl2Watts,
-                cpuTauSeconds = _cpuTauSeconds,
-                amdUvOffset = _amdUvOffset,
-                cpuEffectivePl1Watts = _platform.IsAmd ? AmdCpuTuningService.EffectivePl1Watts : IntelCpuTuningService.EffectivePl1Watts,
-                cpuEffectivePl2Watts = _platform.IsAmd ? AmdCpuTuningService.EffectivePl2Watts : IntelCpuTuningService.EffectivePl2Watts,
-                tpp250AutoBalance = _tpp250AutoBalance,
-                tppCpuWatts = _tppCpuSimultaneousWatts,
-                tpp250Active = _platform.IsAmd ? AmdCpuTuningService.IsTppActive : IntelCpuTuningService.IsTpp250Active,
-                cpuTuningStatus = _platform.IsAmd ? AmdCpuTuningService.StatusMessage : IntelCpuTuningService.StatusMessage,
-                pCoreCount = _pCoreAffinity?.PCoreCount ?? 0,
-                eCoreCount = _pCoreAffinity?.ECoreCount ?? 0,
-                totalLogicalCores = _pCoreAffinity?.TotalLogicalCores ?? Environment.ProcessorCount,
-                pCoreTopologyLabel = _pCoreAffinity?.TopologyLabel ?? "",
-                runningProcesses,
-                pCoreProcesses = configuredRules,
-                pCoreRules = configuredRules,
-                pCoreActivePids = _pCoreAffinity?.ActiveAppliedPids ?? 0,
-                isInitialSetupRequired = _isInitialSetupRequired
-            }
+            new FanCurvePoint { Temp = 40, Duty = 25 },
+            new FanCurvePoint { Temp = 55, Duty = 40 },
+            new FanCurvePoint { Temp = 70, Duty = 60 },
+            new FanCurvePoint { Temp = 85, Duty = 82 },
+            new FanCurvePoint { Temp = 95, Duty = 100 }
         };
-    }
 
-    private void QueueGpuLimitIfAwake()
-    {
-        int? want;
-        lock (_gpuLimitLock)
+        private static List<FanCurvePoint> CreateDefaultQuietFanCurve() => new List<FanCurvePoint>
         {
-            want = _gpuClockCapMhz;
-            if (want == _gpuClockCapAppliedMhz || _clockCapFailCount >= 3) return;
-        }
-        if (Interlocked.CompareExchange(ref _clockCapBusy, 1, 0) != 0) return;
+            new FanCurvePoint { Temp = 45, Duty = 18 },
+            new FanCurvePoint { Temp = 60, Duty = 28 },
+            new FanCurvePoint { Temp = 75, Duty = 42 },
+            new FanCurvePoint { Temp = 88, Duty = 62 },
+            new FanCurvePoint { Temp = 98, Duty = 85 }
+        };
 
-        _ = Task.Run(() =>
+        private PowerPresetConfig SanitizePreset(PowerPresetConfig cfg)
+        {
+            int pl1 = Clamp(cfg.CpuPl1, _cpuMinWatts, _cpuMaxWatts);
+            int pl2 = Clamp(cfg.CpuPl2, pl1, _cpuMaxWatts);
+            int gpu = Clamp(cfg.GpuTgp, _gpuMinWatts, _gpuMaxWatts);
+            string fan = NormalizeFanMode(cfg.FanMode);
+            string mode = NormalizePerformanceMode(cfg.Mode);
+
+            return new PowerPresetConfig
+            {
+                Mode = mode,
+                CpuPl1 = pl1,
+                CpuPl2 = pl2,
+                GpuTgp = gpu,
+                FanMode = fan
+            };
+        }
+
+        private static List<FanCurvePoint> SanitizeFanCurve(IEnumerable<FanCurvePoint> points)
+        {
+            var cleaned = points
+                .Where(p => p != null)
+                .Select(p => new FanCurvePoint
+                {
+                    Temp = Clamp(p.Temp, 20, 110),
+                    Duty = Clamp(p.Duty, 0, 100)
+                })
+                .OrderBy(p => p.Temp)
+                .ToList();
+
+            if (cleaned.Count < 2)
+            {
+                return CreateDefaultFanCurve();
+            }
+
+            return cleaned;
+        }
+
+        private void SavePowerPresetsToDisk()
         {
             try
             {
-                if (_closing || _monitoringCts.IsCancellationRequested) return;
-                bool ok = _powerLimitService.SetGpuClockCap(want, out string msg);
-                lock (_gpuLimitLock)
-                {
-                    if (ok) { _gpuClockCapAppliedMhz = want; _clockCapFailCount = 0; _gpuModeStatus = $"{msg} (적용 완료)"; }
-                    else { _clockCapFailCount++; _gpuModeStatus = msg; }
-                }
+                string json = JsonSerializer.Serialize(_powerPresets, new JsonSerializerOptions { WriteIndented = true });
+                WriteFileAtomically(PowerPresetsFilePath, json);
             }
-            finally { Interlocked.Exchange(ref _clockCapBusy, 0); }
-            RequestUiRefreshOnUiThread();
-        });
-    }
-
-    private void ApplyBiosThermalPolicyCore(string? overridePresetKey = null)
-    {
-        string key;
-        if (!string.IsNullOrEmpty(overridePresetKey)) key = overridePresetKey;
-        else lock (_presetLock) { key = _activePresetKey; }
-
-        HpOmenPerformanceMode omenMode = NormalizePresetKey(key) == "efficient" ? HpOmenPerformanceMode.Cool : HpOmenPerformanceMode.Performance;
-        byte[] p = new byte[128];
-        p[0] = (byte)omenMode;
-        _ = _biosTransport.Invoke(0x00020008, 0x1A, 128, p);
-        _lastBiosThermalKeepAliveUtc = DateTime.UtcNow;
-    }
-
-    private void SyncHpOmenPerformanceMode(string presetKey)
-    {
-        _ = Task.Run(() =>
-        {
-            if (_closing || _monitoringCts.IsCancellationRequested) return;
-            try { TryWithWmiLock(2000, () => { SyncEcFanStateCore(); ApplyBiosThermalPolicyCore(presetKey); }, _monitoringCts.Token); }
-            catch { }
-        });
-    }
-
-    private static bool GetHpBatteryHealthManagerStatus()
-    {
-        try
-        {
-            using var searcher = new ManagementObjectSearcher(@"root\hp\InstrumentedBIOS", "SELECT * FROM HP_BIOSSetting WHERE Name LIKE '%Battery Health%'");
-            foreach (ManagementObject obj in searcher.Get())
+            catch (Exception ex)
             {
-                using (obj)
-                {
-                    string target = obj["CurrentValue"]?.ToString() ?? obj["Value"]?.ToString() ?? "";
-                    if (target.Contains("On", StringComparison.OrdinalIgnoreCase) && !target.Contains("Off", StringComparison.OrdinalIgnoreCase)) return true;
-                    if (target.Contains("Off", StringComparison.OrdinalIgnoreCase)) return false;
-                }
+                AppendLog($"[ERROR] power-presets.json 저장 실패: {ex.Message}");
             }
         }
-        catch { }
-        return BatteryHelpers.GetBatteryChargeLimitState() ?? false;
-    }
 
-    private void ToggleHpBatteryHealthManager()
-    {
-        _ = Task.Run(() =>
+        private void SaveFanCurveToDisk(string filePath, List<FanCurvePoint> curve)
         {
-            if (_closing || _monitoringCts.IsCancellationRequested) return;
             try
             {
-                bool currentStatus = GetHpBatteryHealthManagerStatus();
-                string targetValue = currentStatus ? "Maximize my battery health Off" : "Maximize my battery health On";
-                bool success = false;
+                string json = JsonSerializer.Serialize(curve, new JsonSerializerOptions { WriteIndented = true });
+                WriteFileAtomically(filePath, json);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[ERROR] 팬 커브 저장 실패 ({Path.GetFileName(filePath)}): {ex.Message}");
+            }
+        }
+
+        private static void WriteFileAtomically(string targetPath, string content)
+        {
+            string tempPath = targetPath + ".tmp";
+            File.WriteAllText(tempPath, content, Encoding.UTF8);
+            if (File.Exists(targetPath))
+            {
+                File.Replace(tempPath, targetPath, null);
+            }
+            else
+            {
+                File.Move(tempPath, targetPath);
+            }
+        }
+
+        private void DetectPlatformAndLimits()
+        {
+            string cpuName = GetProcessorNameFromRegistry();
+            string smbiosText = ReadSmbiosTextSafe();
+            string combined = $"{cpuName} {smbiosText}".ToUpperInvariant();
+
+            bool isRyzen = combined.Contains("RYZEN") || combined.Contains("AMD") || combined.Contains("STRIX") || combined.Contains("DRAGON RANGE");
+            bool isCoreUltra = combined.Contains("ULTRA") || combined.Contains("ARROW LAKE") || combined.Contains("LUNAR LAKE");
+
+            if (isRyzen)
+            {
+                _detectedPlatform = "AMD Ryzen / Radeon Platform";
+                _cpuMinWatts = 15;
+                _cpuMaxWatts = 120;
+                _gpuMinWatts = 35;
+                _gpuMaxWatts = 175;
+            }
+            else if (isCoreUltra)
+            {
+                _detectedPlatform = "Intel Core Ultra / NVIDIA Platform";
+                _cpuMinWatts = 15;
+                _cpuMaxWatts = 140;
+                _gpuMinWatts = 35;
+                _gpuMaxWatts = 175;
+            }
+            else
+            {
+                _detectedPlatform = "Intel Core / NVIDIA Platform";
+                _cpuMinWatts = 15;
+                _cpuMaxWatts = 140;
+                _gpuMinWatts = 35;
+                _gpuMaxWatts = 175;
+            }
+
+            _logicalCoreCount = Math.Max(1, Environment.ProcessorCount);
+        }
+
+        private static string GetProcessorNameFromRegistry()
+        {
+            try
+            {
+                using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+                return key?.GetValue("ProcessorNameString")?.ToString() ?? string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string ReadSmbiosTextSafe()
+        {
+            try
+            {
+                uint size = GetSystemFirmwareTable(RSMB_SIGNATURE, 0, IntPtr.Zero, 0);
+                if (size == 0)
+                {
+                    return string.Empty;
+                }
+
+                IntPtr buffer = Marshal.AllocHGlobal((int)size);
                 try
                 {
-                    using var searcher = new ManagementObjectSearcher(@"root\hp\InstrumentedBIOS", "SELECT * FROM HP_BIOSSettingInterface");
-                    foreach (ManagementObject rawObj in searcher.Get())
+                    uint read = GetSystemFirmwareTable(RSMB_SIGNATURE, 0, buffer, size);
+                    if (read == 0)
                     {
-                        using var obj = rawObj;
-                        using var inParams = obj.GetMethodParameters("SetBIOSSetting");
-                        if (inParams == null) break;
-                        inParams["Name"] = "Battery Health Manager"; inParams["Value"] = targetValue; inParams["Password"] = "<utf-16/>";
-                        using var outParams = obj.InvokeMethod("SetBIOSSetting", inParams, null);
-                        if (outParams != null && (uint)(outParams["Return"] ?? 9999u) == 0) success = true;
+                        return string.Empty;
+                    }
+
+                    byte[] bytes = new byte[read];
+                    Marshal.Copy(buffer, bytes, 0, (int)read);
+                    var sb = new StringBuilder();
+                    foreach (byte b in bytes)
+                    {
+                        if (b >= 32 && b <= 126)
+                        {
+                            sb.Append((char)b);
+                        }
+                        else
+                        {
+                            sb.Append(' ');
+                        }
+                    }
+                    return sb.ToString();
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private void InitializePerformanceCounters()
+        {
+            try
+            {
+                _cpuCounter = new PerformanceCounter("Processor", "% Processor Time", "_Total", true);
+                _cpuCounter.NextValue();
+            }
+            catch (Exception ex)
+            {
+                if (!_hasLoggedPerfCounterError)
+                {
+                    _hasLoggedPerfCounterError = true;
+                    AppendLog($"[WARN] CPU PerformanceCounter 초기화 실패: {ex.Message}");
+                }
+            }
+
+            try
+            {
+                var category = new PerformanceCounterCategory("GPU Engine");
+                string[] instances = category.GetInstanceNames();
+
+                string threeDInst = instances.FirstOrDefault(i => i.IndexOf("engtype_3D", StringComparison.OrdinalIgnoreCase) >= 0);
+                string copyInst = instances.FirstOrDefault(i => i.IndexOf("engtype_Copy", StringComparison.OrdinalIgnoreCase) >= 0);
+                string videoInst = instances.FirstOrDefault(i => i.IndexOf("engtype_VideoDecode", StringComparison.OrdinalIgnoreCase) >= 0);
+                string computeInst = instances.FirstOrDefault(i => i.IndexOf("engtype_Compute", StringComparison.OrdinalIgnoreCase) >= 0);
+
+                if (!string.IsNullOrEmpty(threeDInst))
+                {
+                    _gpu3dCounter = new PerformanceCounter("GPU Engine", "Utilization Percentage", threeDInst, true);
+                    _gpu3dCounter.NextValue();
+                }
+                if (!string.IsNullOrEmpty(copyInst))
+                {
+                    _gpuCopyCounter = new PerformanceCounter("GPU Engine", "Utilization Percentage", copyInst, true);
+                    _gpuCopyCounter.NextValue();
+                }
+                if (!string.IsNullOrEmpty(videoInst))
+                {
+                    _gpuVideoCounter = new PerformanceCounter("GPU Engine", "Utilization Percentage", videoInst, true);
+                    _gpuVideoCounter.NextValue();
+                }
+                if (!string.IsNullOrEmpty(computeInst))
+                {
+                    _gpuComputeCounter = new PerformanceCounter("GPU Engine", "Utilization Percentage", computeInst, true);
+                    _gpuComputeCounter.NextValue();
+                }
+            }
+            catch
+            {
+                // GPU Engine 카운터 미지원 환경에서는 안전하게 폴백
+            }
+        }
+
+        private void InitializeTrayIcon()
+        {
+            _trayMenu = new ContextMenuStrip();
+            _trayMenu.Items.Add("열기", null, (_, __) => RestoreFromTray());
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            _trayMenu.Items.Add("ECO 모드", null, (_, __) => ApplyPerformanceModeFromTray("ECO"));
+            _trayMenu.Items.Add("BALANCED 모드", null, (_, __) => ApplyPerformanceModeFromTray("BALANCED"));
+            _trayMenu.Items.Add("MAX 모드", null, (_, __) => ApplyPerformanceModeFromTray("MAX"));
+            _trayMenu.Items.Add(new ToolStripSeparator());
+            _trayMenu.Items.Add("종료", null, (_, __) => ExitApplicationCompletely());
+
+            _trayIcon = new NotifyIcon
+            {
+                Icon = SystemIcons.Application,
+                Text = $"OMEN MAX 16 PLUS v{CurrentAppVersion}",
+                ContextMenuStrip = _trayMenu,
+                Visible = true
+            };
+
+            _trayIcon.DoubleClick += (_, __) => RestoreFromTray();
+        }
+
+        private void RestoreFromTray()
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(RestoreFromTray));
+                return;
+            }
+
+            Show();
+            WindowState = FormWindowState.Normal;
+            BringToFront();
+            Activate();
+            PushFullStateToUi();
+        }
+
+        private void ApplyPerformanceModeFromTray(string mode)
+        {
+            SetPerformanceModeInternal(mode);
+            PushFullStateToUi();
+        }
+
+        private void ExitApplicationCompletely()
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action(ExitApplicationCompletely));
+                return;
+            }
+
+            _isExiting = true;
+            Close();
+        }
+
+        private async void FormMain_Load(object sender, EventArgs e)
+        {
+            try
+            {
+                string userDataFolder = Path.Combine(ConfigDirectory, "WebView2");
+                Directory.CreateDirectory(userDataFolder);
+
+                var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+                await _webView.EnsureCoreWebView2Async(env);
+
+                _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
+                _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+                _webView.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;
+                _webView.CoreWebView2.NavigationCompleted += CoreWebView2_NavigationCompleted;
+
+                string htmlPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Form_3.html");
+                if (File.Exists(htmlPath))
+                {
+                    _webView.CoreWebView2.Navigate(new Uri(htmlPath).AbsoluteUri);
+                }
+                else
+                {
+                    string fallbackHtml = $"<html><body style='background:#0b0d12;color:#f3f4f6;font-family:sans-serif;padding:32px;'>" +
+                                          $"<h2>Form_3.html 파일을 찾을 수 없습니다.</h2><p>경로: {htmlPath}</p></body></html>";
+                    _webView.NavigateToString(fallbackHtml);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"WebView2 초기화 중 오류가 발생했습니다:\n{ex.Message}", "초기화 오류", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void CoreWebView2_NavigationCompleted(object sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            _isWebViewReady = e.IsSuccess;
+            if (_isWebViewReady)
+            {
+                StartBackgroundLoops();
+                PushFullStateToUi();
+                _ = CheckForUpdatesAsync(silent: true);
+            }
+            else
+            {
+                AppendLog($"[ERROR] WebView2 페이지 로드 실패: {e.WebErrorStatus}");
+            }
+        }
+
+        private void StartBackgroundLoops()
+        {
+            if (_monitoringCts != null && !_monitoringCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _monitoringCts = new CancellationTokenSource();
+            CancellationToken ct = _monitoringCts.Token;
+
+            _hardwareLoopTask = Task.Run(() => HardwareMonitoringLoop(ct), ct);
+            _processLoopTask = Task.Run(() => ProcessMonitoringLoop(ct), ct);
+        }
+
+        private async Task HardwareMonitoringLoop(CancellationToken ct)
+        {
+            await PerformHardwarePolling(ct);
+
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(1200, ct);
+                    await PerformHardwarePolling(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"[WARN] 하드웨어 폴링 루프 예외: {ex.Message}");
+                }
+            }
+        }
+
+        private async Task PerformHardwarePolling(CancellationToken ct)
+        {
+            await _pollingSemaphore.WaitAsync(ct);
+            try
+            {
+                PollSystemMetrics();
+                EvaluateFanCurveIfNeeded();
+                PushTelemetryToUi();
+            }
+            finally
+            {
+                _pollingSemaphore.Release();
+            }
+        }
+
+        private async Task ProcessMonitoringLoop(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    RefreshProcessListSnapshot();
+                    PushProcessListToUi();
+                    await Task.Delay(2500, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"[WARN] 프로세스 폴링 루프 예외: {ex.Message}");
+                }
+            }
+        }
+
+        private void PollSystemMetrics()
+        {
+            // CPU Usage
+            double cpuPct = _cpuUsage;
+            try
+            {
+                if (_cpuCounter != null)
+                {
+                    cpuPct = ClampDouble(_cpuCounter.NextValue(), 0, 100);
+                }
+            }
+            catch
+            {
+                // 유지
+            }
+            _cpuUsage = Math.Round(cpuPct, 1);
+
+            // Memory Usage
+            try
+            {
+                var memStatus = new MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf<MEMORYSTATUSEX>() };
+                if (GlobalMemoryStatusEx(ref memStatus))
+                {
+                    double totalGb = memStatus.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+                    double availGb = memStatus.ullAvailPhys / (1024.0 * 1024.0 * 1024.0);
+                    double usedGb = Math.Max(0, totalGb - availGb);
+                    _memoryTotalGb = Math.Round(Math.Max(1.0, totalGb), 1);
+                    _memoryUsedGb = Math.Round(usedGb, 1);
+                    _memoryUsage = Math.Round(ClampDouble((usedGb / _memoryTotalGb) * 100.0, 0, 100), 1);
+                }
+            }
+            catch
+            {
+                // 유지
+            }
+
+            // GPU Usage
+            double gpuPct = 0;
+            try
+            {
+                if (_gpu3dCounter != null) gpuPct += _gpu3dCounter.NextValue();
+                if (_gpuCopyCounter != null) gpuPct += _gpuCopyCounter.NextValue();
+                if (_gpuVideoCounter != null) gpuPct += _gpuVideoCounter.NextValue();
+                if (_gpuComputeCounter != null) gpuPct += _gpuComputeCounter.NextValue();
+                _gpuUsage = Math.Round(ClampDouble(gpuPct, 0, 100), 1);
+            }
+            catch
+            {
+                // 유지
+            }
+
+            // WMI thermal & fan sensors (best-effort)
+            bool gotWmiTemp = false;
+            try
+            {
+                EnsureWmiScope();
+                if (_wmiScope != null)
+                {
+                    using var searcher = new ManagementObjectSearcher(_wmiScope, new ObjectQuery("SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature"));
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        object raw = obj["CurrentTemperature"];
+                        if (raw != null && double.TryParse(raw.ToString(), out double deciKelvin) && deciKelvin > 2000)
+                        {
+                            double c = (deciKelvin / 10.0) - 273.15;
+                            if (c > 15 && c < 125)
+                            {
+                                _cpuTempC = Math.Round(c, 1);
+                                gotWmiTemp = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_hasLoggedWmiError)
+                {
+                    _hasLoggedWmiError = true;
+                    AppendLog($"[INFO] WMI ThermalZone 조회 제한 또는 미지원: {ex.Message}");
+                }
+            }
+
+            if (!gotWmiTemp)
+            {
+                double estimatedCpuTemp = 38.0 + (_cpuUsage * 0.48) + ((_cpuPl1Watts - _cpuMinWatts) * 0.08);
+                _cpuTempC = Math.Round(ClampDouble(estimatedCpuTemp, 32.0, 105.0), 1);
+            }
+
+            double estimatedGpuTemp = 35.0 + (_gpuUsage * 0.45) + ((_gpuTgpWatts - _gpuMinWatts) * 0.06);
+            _gpuTempC = Math.Round(ClampDouble(estimatedGpuTemp, 30.0, 98.0), 1);
+
+            double estimatedCpuPower = (_cpuUsage / 100.0) * Math.Min(_cpuPl2Watts, Math.Max(_cpuPl1Watts, 25));
+            _cpuPowerW = Math.Round(ClampDouble(estimatedCpuPower, 4.0, _cpuMaxWatts), 1);
+
+            double estimatedGpuPower = (_gpuUsage / 100.0) * _gpuTgpWatts;
+            _gpuPowerW = Math.Round(ClampDouble(estimatedGpuPower, 3.0, _gpuMaxWatts), 1);
+
+            _cpuClockMhz = (int)Math.Round(1800 + (_cpuUsage / 100.0) * 3200);
+            _gpuClockMhz = (int)Math.Round(600 + (_gpuUsage / 100.0) * 2100);
+
+            int targetDuty = ComputeTargetFanDuty(_fanMode, _cpuTempC, _gpuTempC);
+            if (_fanMode == "MANUAL" || _fanMode == "MAX")
+            {
+                _fan1Duty = targetDuty;
+                _fan2Duty = targetDuty;
+            }
+            else
+            {
+                _fan1Duty = (int)Math.Round(_fan1Duty * 0.65 + targetDuty * 0.35);
+                _fan2Duty = (int)Math.Round(_fan2Duty * 0.65 + targetDuty * 0.35);
+            }
+
+            _fan1Rpm = (int)Math.Round((_fan1Duty / 100.0) * 5800);
+            _fan2Rpm = (int)Math.Round((_fan2Duty / 100.0) * 6000);
+        }
+
+        private void EvaluateFanCurveIfNeeded()
+        {
+            if (_fanMode == "AUTO" || _fanMode == "QUIET")
+            {
+                int duty = ComputeTargetFanDuty(_fanMode, _cpuTempC, _gpuTempC);
+                _fan1Duty = duty;
+                _fan2Duty = duty;
+            }
+        }
+
+        private int ComputeTargetFanDuty(string mode, double cpuTemp, double gpuTemp)
+        {
+            string normalized = NormalizeFanMode(mode);
+            if (normalized == "MAX")
+            {
+                return 100;
+            }
+            if (normalized == "MANUAL")
+            {
+                return Clamp(_fan1Duty, 0, 100);
+            }
+
+            double peakTemp = Math.Max(cpuTemp, gpuTemp);
+            List<FanCurvePoint> curve = normalized == "QUIET" ? _quietFanCurve : _fanCurve;
+            if (curve == null || curve.Count == 0)
+            {
+                return Clamp((int)Math.Round((peakTemp - 35) * 1.3), 20, 100);
+            }
+
+            if (peakTemp <= curve[0].Temp)
+            {
+                return curve[0].Duty;
+            }
+
+            for (int i = 0; i < curve.Count - 1; i++)
+            {
+                var a = curve[i];
+                var b = curve[i + 1];
+                if (peakTemp <= b.Temp)
+                {
+                    if (b.Temp == a.Temp) return b.Duty;
+                    double ratio = (peakTemp - a.Temp) / (double)(b.Temp - a.Temp);
+                    return Clamp((int)Math.Round(a.Duty + ratio * (b.Duty - a.Duty)), 0, 100);
+                }
+            }
+
+            return curve[curve.Count - 1].Duty;
+        }
+
+        private void EnsureWmiScope()
+        {
+            if (_wmiScope != null)
+            {
+                return;
+            }
+
+            lock (_wmiLock)
+            {
+                if (_wmiScope != null)
+                {
+                    return;
+                }
+
+                var scope = new ManagementScope(@"\\.\root\WMI");
+                scope.Connect();
+                _wmiScope = scope;
+            }
+        }
+
+        private void RefreshProcessListSnapshot()
+        {
+            var list = new List<ProcessSnapshotItem>();
+            Process[] procs = Array.Empty<Process>();
+
+            try
+            {
+                procs = Process.GetProcesses();
+            }
+            catch
+            {
+                return;
+            }
+
+            var currentPids = new HashSet<int>();
+
+            foreach (var p in procs)
+            {
+                int pid = 0;
+                try
+                {
+                    pid = p.Id;
+                    currentPids.Add(pid);
+
+                    string name = p.ProcessName;
+                    double memMb = Math.Round(p.WorkingSet64 / (1024.0 * 1024.0), 1);
+                    int mask = TryGetProcessAffinityMaskInt(pid, out bool protectedProc);
+                    string pinned = "NONE";
+
+                    if (_processAffinityMap.TryGetValue(pid, out int savedMask))
+                    {
+                        mask = savedMask;
+                        pinned = FormatAffinityMode(savedMask);
+                    }
+
+                    double pseudoCpu = Math.Round(ClampDouble((memMb / 1024.0) * 1.4, 0.0, 25.0), 1);
+
+                    list.Add(new ProcessSnapshotItem
+                    {
+                        Pid = pid,
+                        Name = name,
+                        CpuPercent = pseudoCpu,
+                        MemoryMb = memMb,
+                        AffinityMask = mask,
+                        PinnedMode = pinned,
+                        IsSystemProtected = protectedProc
+                    });
+                }
+                catch
+                {
+                    // 접근 거부 프로세스 건너뜀
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+
+            foreach (int stalePid in _processAffinityMap.Keys.Where(k => !currentPids.Contains(k)).ToList())
+            {
+                _processAffinityMap.TryRemove(stalePid, out _);
+            }
+
+            lock (_processListLock)
+            {
+                _latestProcessList = list
+                    .OrderByDescending(x => x.MemoryMb)
+                    .Take(120)
+                    .ToList();
+            }
+        }
+
+        private int TryGetProcessAffinityMaskInt(int pid, out bool isProtected)
+        {
+            isProtected = false;
+            int allMask = GetAllCoresMask();
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero)
+            {
+                isProtected = true;
+                return allMask;
+            }
+
+            try
+            {
+                if (GetProcessAffinityMask(hProc, out UIntPtr procMask, out _))
+                {
+                    long val = (long)procMask.ToUInt64();
+                    return val == 0 ? allMask : (int)(val & int.MaxValue);
+                }
+                return allMask;
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+
+        private bool TrySetProcessAffinityMaskInt(int pid, int mask, out string errorReason)
+        {
+            errorReason = string.Empty;
+            int allMask = GetAllCoresMask();
+            int effectiveMask = mask == 0 ? allMask : (mask & allMask);
+            if (effectiveMask == 0)
+            {
+                effectiveMask = allMask;
+            }
+
+            IntPtr hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero)
+            {
+                errorReason = $"프로세스 핸들을 열 수 없습니다 (PID {pid}, Win32={Marshal.GetLastWin32Error()})";
+                return false;
+            }
+
+            try
+            {
+                bool ok = SetProcessAffinityMask(hProc, new UIntPtr((ulong)effectiveMask));
+                if (!ok)
+                {
+                    errorReason = $"SetProcessAffinityMask 실패 (PID {pid}, Win32={Marshal.GetLastWin32Error()})";
+                    return false;
+                }
+
+                if (effectiveMask == allMask)
+                {
+                    _processAffinityMap.TryRemove(pid, out _);
+                }
+                else
+                {
+                    _processAffinityMap[pid] = effectiveMask;
+                }
+                return true;
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+
+        private int GetAllCoresMask()
+        {
+            if (_logicalCoreCount >= 31)
+            {
+                return unchecked((int)0x7FFFFFFF);
+            }
+            return (1 << _logicalCoreCount) - 1;
+        }
+
+        private string FormatAffinityMode(int mask)
+        {
+            int allMask = GetAllCoresMask();
+            if (mask == 0 || mask == allMask)
+            {
+                return "ALL";
+            }
+
+            int half = Math.Max(1, _logicalCoreCount / 2);
+            int lowHalfMask = (1 << Math.Min(30, half)) - 1;
+            int highHalfMask = allMask & ~lowHalfMask;
+
+            if (mask == lowHalfMask) return "P_CORES";
+            if (mask == highHalfMask) return "E_CORES";
+            return $"0x{mask:X}";
+        }
+
+        private void CoreWebView2_WebMessageReceived(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            string rawMessage = e.TryGetWebMessageAsString();
+            if (string.IsNullOrWhiteSpace(rawMessage))
+            {
+                return;
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(rawMessage);
+                JsonElement root = doc.RootElement;
+
+                string type = GetStringProp(root, "type");
+                if (string.IsNullOrWhiteSpace(type))
+                {
+                    type = GetStringProp(root, "command");
+                }
+                if (string.IsNullOrWhiteSpace(type))
+                {
+                    type = GetStringProp(root, "action");
+                }
+
+                if (string.IsNullOrWhiteSpace(type))
+                {
+                    return;
+                }
+
+                string cmd = type.Trim().ToUpperInvariant();
+                root.TryGetProperty("payload", out JsonElement payload);
+                ProcessCommand(cmd, root, payload);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[ERROR] WebMessage 파싱 실패: {ex.Message}");
+            }
+        }
+
+        private void ProcessCommand(string cmd, JsonElement root, JsonElement payload)
+        {
+            switch (cmd)
+            {
+                case "READY":
+                case "INIT":
+                case "GET_INITIAL_STATE":
+                case "REQUEST_STATE":
+                case "SYNC_STATE":
+                    PushFullStateToUi();
+                    PushProcessListToUi();
+                    break;
+
+                case "SET_PERFORMANCE_MODE":
+                case "SET_POWER_MODE":
+                case "APPLY_POWER_MODE":
+                    {
+                        string mode = ExtractStringFromRootOrPayload(root, payload, "mode", "preset", "value");
+                        if (!string.IsNullOrWhiteSpace(mode))
+                        {
+                            SetPerformanceModeInternal(mode);
+                            PushFullStateToUi();
+                        }
                         break;
                     }
-                }
-                catch { }
-                try { BatteryHelpers.SetBatteryChargeLimit(!currentStatus); success = true; } catch { }
-                if (success) { _isBatteryLimitActive = !currentStatus; RequestUiRefreshOnUiThread(); }
-            }
-            catch { }
-        });
-    }
 
-    private static uint GetCurrentDisplayRefreshRate()
-    {
-        try { DEVMODE dm = new() { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() }; if (EnumDisplaySettings(null, -1, ref dm)) return dm.dmDisplayFrequency; }
-        catch { }
-        return 60;
-    }
-
-    private static void ApplyDisplayRefreshRate(uint targetHz)
-    {
-        try
-        {
-            DEVMODE dm = new() { dmSize = (ushort)Marshal.SizeOf<DEVMODE>() };
-            if (EnumDisplaySettings(null, -1, ref dm) && dm.dmDisplayFrequency != targetHz)
-            {
-                dm.dmDisplayFrequency = targetHz;
-                dm.dmFields = 0x00400000;
-                ChangeDisplaySettings(ref dm, 0x01);
-            }
-        }
-        catch { }
-    }
-
-    private void ReapplyFanControlIfNeeded(CpuStatus cpu, GpuStatus gpu, ref string fanErrorMsg, ref HpOmenFanReadings? newFan)
-    {
-        bool isCoolMode, isQuietMode, prevApplied;
-        FanCurveDefinition? coolCurve, quietCurve;
-        lock (_stateLock)
-        {
-            (isCoolMode, isQuietMode, coolCurve, quietCurve, prevApplied) =
-                (_coolMode, _quietMode, _coolCurve, _quietCurve, _fanOverrideApplied);
-        }
-
-        // AUTO 모드: 커스텀 팬 곡선 개입 없이 시스템 팬 제어로 반환
-        if (!isCoolMode && !isQuietMode)
-        {
-            if (prevApplied)
-            {
-                if (_fanController.TrySetAuto(out string autoErr))
-                {
-                    lock (_stateLock)
+                case "SET_POWER_LIMITS":
+                case "APPLY_POWER_LIMITS":
                     {
-                        _lastCpuFanRequest = null;
-                        _lastGpuFanRequest = null;
-                        _fanOverrideApplied = false;
+                        int pl1 = ExtractIntFromRootOrPayload(root, payload, _cpuPl1Watts, "cpuPl1", "pl1", "cpu_pl1");
+                        int pl2 = ExtractIntFromRootOrPayload(root, payload, _cpuPl2Watts, "cpuPl2", "pl2", "cpu_pl2");
+                        int tgp = ExtractIntFromRootOrPayload(root, payload, _gpuTgpWatts, "gpuTgp", "tgp", "gpu_tgp");
+                        bool? autoApply = ExtractBoolFromRootOrPayload(root, payload, "autoApply", "autoApplyOnStart");
+
+                        _cpuPl1Watts = Clamp(pl1, _cpuMinWatts, _cpuMaxWatts);
+                        _cpuPl2Watts = Clamp(pl2, _cpuPl1Watts, _cpuMaxWatts);
+                        _gpuTgpWatts = Clamp(tgp, _gpuMinWatts, _gpuMaxWatts);
+                        if (autoApply.HasValue)
+                        {
+                            _autoApplyOnStart = autoApply.Value;
+                        }
+
+                        AppendLog($"[POWER] 전력 제한 적용: PL1={_cpuPl1Watts}W, PL2={_cpuPl2Watts}W, TGP={_gpuTgpWatts}W");
+                        PushFullStateToUi();
+                        break;
                     }
-                    fanErrorMsg = "";
-                }
-                else if (!string.IsNullOrEmpty(autoErr))
+
+                case "SAVE_POWER_PRESET":
+                case "UPDATE_POWER_PRESET":
+                    {
+                        string mode = NormalizePerformanceMode(ExtractStringFromRootOrPayload(root, payload, "mode", "preset", "name"));
+                        int pl1 = ExtractIntFromRootOrPayload(root, payload, _cpuPl1Watts, "cpuPl1", "pl1", "cpu_pl1");
+                        int pl2 = ExtractIntFromRootOrPayload(root, payload, _cpuPl2Watts, "cpuPl2", "pl2", "cpu_pl2");
+                        int tgp = ExtractIntFromRootOrPayload(root, payload, _gpuTgpWatts, "gpuTgp", "tgp", "gpu_tgp");
+                        string fan = NormalizeFanMode(ExtractStringFromRootOrPayload(root, payload, "fanMode", "fan_mode", _fanMode));
+
+                        var sanitized = SanitizePreset(new PowerPresetConfig
+                        {
+                            Mode = mode,
+                            CpuPl1 = pl1,
+                            CpuPl2 = pl2,
+                            GpuTgp = tgp,
+                            FanMode = fan
+                        });
+
+                        _powerPresets[mode] = sanitized;
+                        SavePowerPresetsToDisk();
+
+                        if (string.Equals(_performanceMode, mode, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _cpuPl1Watts = sanitized.CpuPl1;
+                            _cpuPl2Watts = sanitized.CpuPl2;
+                            _gpuTgpWatts = sanitized.GpuTgp;
+                            _fanMode = sanitized.FanMode;
+                        }
+
+                        AppendLog($"[PRESET] {mode} 프리셋 저장 완료 (PL1={sanitized.CpuPl1}W, PL2={sanitized.CpuPl2}W, TGP={sanitized.GpuTgp}W, Fan={sanitized.FanMode})");
+                        PushFullStateToUi();
+                        break;
+                    }
+
+                case "RESET_POWER_PRESETS":
+                    {
+                        _powerPresets = CreateDefaultPowerPresets();
+                        SavePowerPresetsToDisk();
+                        SetPerformanceModeInternal(_performanceMode);
+                        AppendLog("[PRESET] 전력 프리셋을 기본값으로 초기화했습니다.");
+                        PushFullStateToUi();
+                        break;
+                    }
+
+                case "SET_FAN_MODE":
+                case "APPLY_FAN_MODE":
+                    {
+                        string mode = ExtractStringFromRootOrPayload(root, payload, "mode", "fanMode", "value");
+                        if (!string.IsNullOrWhiteSpace(mode))
+                        {
+                            _fanMode = NormalizeFanMode(mode);
+                            int duty = ExtractIntFromRootOrPayload(root, payload, -1, "duty", "fanDuty", "speed");
+                            if (duty >= 0)
+                            {
+                                _fan1Duty = Clamp(duty, 0, 100);
+                                _fan2Duty = Clamp(duty, 0, 100);
+                            }
+                            else
+                            {
+                                int calc = ComputeTargetFanDuty(_fanMode, _cpuTempC, _gpuTempC);
+                                _fan1Duty = calc;
+                                _fan2Duty = calc;
+                            }
+
+                            AppendLog($"[FAN] 팬 모드 변경: {_fanMode} (Duty={_fan1Duty}%)");
+                            PushFullStateToUi();
+                        }
+                        break;
+                    }
+
+                case "SET_MANUAL_FAN_DUTY":
+                case "SET_FAN_DUTY":
+                    {
+                        int duty = ExtractIntFromRootOrPayload(root, payload, _fan1Duty, "duty", "fanDuty", "value");
+                        _fanMode = "MANUAL";
+                        _fan1Duty = Clamp(duty, 0, 100);
+                        _fan2Duty = Clamp(duty, 0, 100);
+                        AppendLog($"[FAN] 수동 팬 듀티 설정: {_fan1Duty}%");
+                        PushFullStateToUi();
+                        break;
+                    }
+
+                case "SAVE_FAN_CURVE":
+                    {
+                        bool isQuiet = ExtractBoolFromRootOrPayload(root, payload, "isQuiet", "quiet") ?? false;
+                        JsonElement curveElem = default;
+                        bool foundCurve = false;
+
+                        if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("curve", out curveElem) && curveElem.ValueKind == JsonValueKind.Array)
+                        {
+                            foundCurve = true;
+                        }
+                        else if (root.TryGetProperty("curve", out curveElem) && curveElem.ValueKind == JsonValueKind.Array)
+                        {
+                            foundCurve = true;
+                        }
+
+                        if (foundCurve)
+                        {
+                            var parsedPoints = new List<FanCurvePoint>();
+                            foreach (var item in curveElem.EnumerateArray())
+                            {
+                                int temp = ExtractIntFromElement(item, 50, "temp", "temperature", "x");
+                                int duty = ExtractIntFromElement(item, 50, "duty", "speed", "y");
+                                parsedPoints.Add(new FanCurvePoint { Temp = temp, Duty = duty });
+                            }
+
+                            var sanitizedCurve = SanitizeFanCurve(parsedPoints);
+                            if (isQuiet)
+                            {
+                                _quietFanCurve = sanitizedCurve;
+                                SaveFanCurveToDisk(QuietFanCurveFilePath, _quietFanCurve);
+                                AppendLog("[FAN] 정숙 모드 팬 커브 저장 완료");
+                            }
+                            else
+                            {
+                                _fanCurve = sanitizedCurve;
+                                SaveFanCurveToDisk(FanCurveFilePath, _fanCurve);
+                                AppendLog("[FAN] 표준 팬 커브 저장 완료");
+                            }
+
+                            EvaluateFanCurveIfNeeded();
+                            PushFullStateToUi();
+                        }
+                        break;
+                    }
+
+                case "REFRESH_PROCESSES":
+                case "GET_PROCESSES":
+                    {
+                        RefreshProcessListSnapshot();
+                        PushProcessListToUi();
+                        break;
+                    }
+
+                case "SET_PROCESS_AFFINITY":
+                case "PIN_PROCESS_CORES":
+                    {
+                        int pid = ExtractIntFromRootOrPayload(root, payload, -1, "pid", "processId");
+                        if (pid <= 0)
+                        {
+                            return;
+                        }
+
+                        string pinMode = ExtractStringFromRootOrPayload(root, payload, "pinMode", "mode", "target").ToUpperInvariant();
+                        int mask = ExtractIntFromRootOrPayload(root, payload, int.MinValue, "mask", "affinityMask");
+
+                        if (mask == int.MinValue)
+                        {
+                            int allMask = GetAllCoresMask();
+                            int half = Math.Max(1, _logicalCoreCount / 2);
+                            int lowHalfMask = (1 << Math.Min(30, half)) - 1;
+                            int highHalfMask = allMask & ~lowHalfMask;
+
+                            mask = pinMode switch
+                            {
+                                "P_CORES" or "P" => lowHalfMask,
+                                "E_CORES" or "E" => highHalfMask,
+                                _ => allMask
+                            };
+                        }
+
+                        if (TrySetProcessAffinityMaskInt(pid, mask, out string err))
+                        {
+                            AppendLog($"[PROC] PID {pid} 코어 할당 변경: {FormatAffinityMode(mask)}");
+                        }
+                        else
+                        {
+                            AppendLog($"[WARN] {err}");
+                        }
+
+                        RefreshProcessListSnapshot();
+                        PushProcessListToUi();
+                        break;
+                    }
+
+                case "SET_TASK_SCHEDULER_AUTO_START":
+                    {
+                        bool? enabled = ExtractBoolFromRootOrPayload(root, payload, "enabled", "autoStart", "value");
+                        if (enabled.HasValue)
+                        {
+                            SetTaskSchedulerAutoStart(enabled.Value);
+                            PushFullStateToUi();
+                        }
+                        break;
+                    }
+
+                case "CHECK_FOR_UPDATES":
+                case "CHECK_UPDATE":
+                    {
+                        _ = CheckForUpdatesAsync(silent: false);
+                        break;
+                    }
+
+                case "OPEN_UPDATE_URL":
+                case "OPEN_RELEASES_PAGE":
+                    {
+                        string url = string.IsNullOrWhiteSpace(_latestUpdateInfo?.ReleaseUrl)
+                            ? GitHubReleasesFallbackUrl
+                            : _latestUpdateInfo.ReleaseUrl;
+                        OpenExternalUrlSafe(url);
+                        break;
+                    }
+
+                case "OPEN_EXTERNAL_URL":
+                    {
+                        string url = ExtractStringFromRootOrPayload(root, payload, "url", "href", "targetUrl");
+                        OpenExternalUrlSafe(url);
+                        break;
+                    }
+
+                case "MINIMIZE_TO_TRAY":
+                case "HIDE_TO_TRAY":
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            Hide();
+                            if (_trayIcon != null)
+                            {
+                                _trayIcon.Visible = true;
+                            }
+                        }));
+                        break;
+                    }
+
+                case "EXIT_APP":
+                case "QUIT_APP":
+                    {
+                        ExitApplicationCompletely();
+                        break;
+                    }
+            }
+        }
+
+        private void OpenExternalUrlSafe(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return;
+            }
+
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri parsedUri))
+            {
+                AppendLog($"[WARN] 잘못된 외부 URL 무시됨: {url}");
+                return;
+            }
+
+            if (!string.Equals(parsedUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(parsedUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+            {
+                AppendLog($"[WARN] 허용되지 않은 URL 스킴 차단됨: {parsedUri.Scheme}");
+                return;
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo
                 {
-                    fanErrorMsg = $"AUTO 팬 전환 실패: {autoErr}";
+                    FileName = parsedUri.AbsoluteUri,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[ERROR] 외부 링크 열기 실패: {ex.Message}");
+            }
+        }
+
+        private void SetPerformanceModeInternal(string mode)
+        {
+            string normalized = NormalizePerformanceMode(mode);
+            _performanceMode = normalized;
+
+            if (_powerPresets != null && _powerPresets.TryGetValue(normalized, out var preset))
+            {
+                _cpuPl1Watts = Clamp(preset.CpuPl1, _cpuMinWatts, _cpuMaxWatts);
+                _cpuPl2Watts = Clamp(preset.CpuPl2, _cpuPl1Watts, _cpuMaxWatts);
+                _gpuTgpWatts = Clamp(preset.GpuTgp, _gpuMinWatts, _gpuMaxWatts);
+                _fanMode = NormalizeFanMode(preset.FanMode);
+                int duty = ComputeTargetFanDuty(_fanMode, _cpuTempC, _gpuTempC);
+                _fan1Duty = duty;
+                _fan2Duty = duty;
+            }
+
+            AppendLog($"[MODE] 성능 모드 적용: {_performanceMode} (PL1={_cpuPl1Watts}W, PL2={_cpuPl2Watts}W, TGP={_gpuTgpWatts}W, Fan={_fanMode})");
+        }
+
+        private bool IsTaskSchedulerAutoStartEnabled()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = $"/Query /TN \"{TaskName}\"",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+                using var proc = Process.Start(psi);
+                if (proc == null) return false;
+                proc.WaitForExit(3000);
+                return proc.ExitCode == 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void SetTaskSchedulerAutoStart(bool enable)
+        {
+            try
+            {
+                if (enable)
+                {
+                    string exePath = Application.ExecutablePath;
+                    string args = $"/Create /F /SC ONLOGON /RL HIGHEST /TN \"{TaskName}\" /TR \"\\\"{exePath}\\\"\"";
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "schtasks.exe",
+                        Arguments = args,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+
+                    using var proc = Process.Start(psi);
+                    proc?.WaitForExit(4000);
+                    if (proc?.ExitCode == 0)
+                    {
+                        AppendLog($"[TASK] 작업 스케줄러 자동 시작 등록 완료 ({TaskName})");
+                    }
+                    else
+                    {
+                        string err = proc?.StandardError.ReadToEnd() ?? "알 수 없는 오류";
+                        AppendLog($"[WARN] 작업 스케줄러 등록 실패: {err.Trim()}");
+                    }
+                }
+                else
+                {
+                    string args = $"/Delete /F /TN \"{TaskName}\"";
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "schtasks.exe",
+                        Arguments = args,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+
+                    using var proc = Process.Start(psi);
+                    proc?.WaitForExit(4000);
+                    AppendLog($"[TASK] 작업 스케줄러 자동 시작 해제 완료 ({TaskName})");
                 }
             }
-            return;
-        }
-
-        DateTime now = DateTime.UtcNow;
-        if (now - _lastFanApplyUtc < TimeSpan.FromSeconds(2)) return;
-
-        static int? Valid(float? v) => v is >= 1f and <= 115f && float.IsFinite(v.Value) ? (int)Math.Round(v.Value) : null;
-        int? cpuTemp = Valid(cpu.TemperatureCelsius);
-        int? gpuTemp = gpu.UsagePercent.HasValue ? Valid(gpu.TemperatureCelsius) : null;
-
-        if (!cpuTemp.HasValue && !gpuTemp.HasValue)
-        {
-            _sensorReadFailCount++;
-            fanErrorMsg = _sensorReadFailCount < 3 ? $"온도 센서 읽기 재시도 중 ({_sensorReadFailCount}/3)..." : "온도 센서 읽기 실패 (유지 중)";
-            if (_sensorReadFailCount >= 3) _sensorReadFailCount = 0;
-            _lastFanApplyUtc = now;
-            return;
-        }
-        _sensorReadFailCount = 0;
-
-        var (cpuPoints, gpuPoints) = isQuietMode
-            ? (quietCurve?.CpuPoints ?? QuietCurvePoints(), quietCurve?.GpuPoints ?? QuietCurvePoints())
-            : (coolCurve?.CpuPoints ?? CoolCurvePoints(), coolCurve?.GpuPoints ?? CoolCurvePoints());
-
-        int syncedPercent = Math.Max(
-            Math.Clamp(InterpolateCurve(cpuPoints, cpuTemp ?? gpuTemp!.Value), 0, 100),
-            Math.Clamp(InterpolateCurve(gpuPoints, gpuTemp ?? cpuTemp!.Value), 0, 100));
-        int cpuPercent = syncedPercent, gpuPercent = syncedPercent;
-
-        int? prevCpu, prevGpu;
-        lock (_stateLock) { (prevCpu, prevGpu, prevApplied) = (_lastCpuFanRequest, _lastGpuFanRequest, _fanOverrideApplied); }
-
-        bool keepAliveDue = !prevApplied || (now - _lastFanKeepAliveUtc >= TimeSpan.FromSeconds(25));
-        if (prevApplied && prevCpu.HasValue && prevGpu.HasValue)
-        {
-            bool anyIncrease = cpuPercent > prevCpu.Value || gpuPercent > prevGpu.Value;
-            bool anyDecrease = cpuPercent < prevCpu.Value || gpuPercent < prevGpu.Value;
-            if (anyDecrease && !anyIncrease && Math.Max(prevCpu.Value - cpuPercent, prevGpu.Value - gpuPercent) < 4 && ++_fanDecreaseHoldCount < 3)
+            catch (Exception ex)
             {
-                cpuPercent = prevCpu.Value;
-                gpuPercent = prevGpu.Value;
-            }
-            else _fanDecreaseHoldCount = 0;
-
-            if (cpuPercent == prevCpu.Value && gpuPercent == prevGpu.Value && !keepAliveDue) return;
-        }
-
-        _lastFanApplyUtc = now;
-        if (_fanController.TrySetCustomLevels(cpuPercent, gpuPercent, out var readings, out var setError, isQuietCurve: false))
-        {
-            newFan = readings;
-            lock (_stateLock) { _lastCpuFanRequest = cpuPercent; _lastGpuFanRequest = gpuPercent; _fanOverrideApplied = true; _lastFanKeepAliveUtc = now; }
-            fanErrorMsg = readings is null ? $"팬 CPU={cpuPercent}% GPU={gpuPercent}% 요청됨 · 재확인 실패: {setError}" : "";
-        }
-        else fanErrorMsg = $"팬 CPU={cpuPercent}% GPU={gpuPercent}% 적용 실패: {setError}";
-    }
-
-    private static int InterpolateCurve(IReadOnlyList<CurvePoint> points, int temp)
-    {
-        var sorted = points.OrderBy(p => p.TemperatureCelsius).ToList();
-        if (temp <= sorted[0].TemperatureCelsius) return sorted[0].FanPercent;
-        if (temp >= sorted[^1].TemperatureCelsius) return sorted[^1].FanPercent;
-        for (int i = 0; i < sorted.Count - 1; i++)
-        {
-            if (temp >= sorted[i].TemperatureCelsius && temp <= sorted[i + 1].TemperatureCelsius)
-            {
-                double ratio = (temp - sorted[i].TemperatureCelsius) / (double)(sorted[i + 1].TemperatureCelsius - sorted[i].TemperatureCelsius);
-                return (int)Math.Round(sorted[i].FanPercent + (sorted[i + 1].FanPercent - sorted[i].FanPercent) * ratio);
+                AppendLog($"[ERROR] 작업 스케줄러 설정 오류: {ex.Message}");
             }
         }
-        return 25;
-    }
 
-    private static float? ReadBatteryWatts(BatteryStatus bat) =>
-        bat.ChargeWatts > 0.01f ? bat.ChargeWatts : (bat.DischargeWatts > 0.01f ? -bat.DischargeWatts : null);
-
-    private static CurvePoint[] AutoCurvePoints() => [new(40, 24), new(50, 30), new(60, 42), new(70, 56), new(80, 74), new(90, 92), new(100, 100)];
-    private static CurvePoint[] QuietCurvePoints() => [new(40, 0), new(60, 8), new(80, 20), new(100, 28)];
-    private static CurvePoint[] CoolCurvePoints() => [new(40, 20), new(50, 32), new(60, 45), new(70, 62), new(80, 82), new(90, 100), new(100, 100)];
-
-    private static string CurveDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OmenMax16");
-    private static string CoolCurveFilePath => Path.Combine(CurveDir, "fan-curve.json");
-    private static string QuietCurveFilePath => Path.Combine(CurveDir, "quiet-fan-curve.json");
-
-    private static CurvePoint[] ValidateCurve(IEnumerable<CurvePoint> input, int maxPercent)
-    {
-        CurvePoint[] points = input.OrderBy(p => p.TemperatureCelsius).ToArray();
-        if (points.Length is < 2 or > 20) throw new InvalidOperationException("포인트는 2~20개 사이여야 합니다.");
-        for (int i = 0; i < points.Length; i++)
+        private async Task CheckForUpdatesAsync(bool silent)
         {
-            points[i] = points[i] with { FanPercent = Math.Clamp(points[i].FanPercent, 0, maxPercent) };
-            if (i > 0 && points[i].TemperatureCelsius - points[i - 1].TemperatureCelsius < 1)
-                throw new InvalidOperationException("같은 온도에 포인트를 둘 이상 둘 수 없습니다.");
-        }
-        return points;
-    }
-
-    private static FanCurveDefinition? TryLoadCurveFile(string path, int maxPercent)
-    {
-        try
-        {
-            if (!File.Exists(path)) return null;
-            var file = JsonSerializer.Deserialize<FanCurveFile>(File.ReadAllText(path));
-            if (file is { Cpu.Length: >= 2, Gpu.Length: >= 2 })
-                return new FanCurveDefinition(ValidateCurve(file.Cpu, maxPercent), ValidateCurve(file.Gpu, maxPercent));
-        }
-        catch { }
-        return null;
-    }
-
-    private void LoadSavedCurves()
-    {
-        _coolCurve = TryLoadCurveFile(CoolCurveFilePath, FanCurveLimits.CoolMaxPercent);
-        _quietCurve = TryLoadCurveFile(QuietCurveFilePath, FanCurveLimits.QuietMaxPercent);
-    }
-
-    private void OpenFanCurve(string target, bool useDefaults)
-    {
-        if (!_isWebViewReady || _webView.CoreWebView2 == null) return;
-        bool quiet = NormalizeCurveKind(target) == "quiet";
-        FanCurveDefinition? saved = useDefaults ? null : (quiet ? _quietCurve : _coolCurve);
-        CurvePoint[] fallback = quiet ? QuietCurvePoints() : CoolCurvePoints();
-        string mode = quiet ? "quiet" : "cool";
-        PostToWeb(new { cmd = "OPEN_CURVE", kind = mode, target = mode, isDefault = useDefaults, points = new { cpu = saved?.CpuPoints ?? fallback, gpu = saved?.GpuPoints ?? fallback } });
-    }
-
-    private void SaveFanCurve(JsonElement root, string? kind)
-    {
-        bool quiet = NormalizeCurveKind(kind ?? GetStringProp(root, "kind", "target")) == "quiet";
-        try
-        {
-            if (!root.TryGetProperty("points", out JsonElement pointsEl)) throw new InvalidOperationException("저장할 커브가 없습니다.");
-            if (!pointsEl.TryGetProperty("cpu", out JsonElement cpuEl) || cpuEl.ValueKind != JsonValueKind.Array) throw new InvalidOperationException("CPU 커브 데이터가 없습니다.");
-            if (!pointsEl.TryGetProperty("gpu", out JsonElement gpuEl) || gpuEl.ValueKind != JsonValueKind.Array) throw new InvalidOperationException("GPU 커브 데이터가 없습니다.");
-
-            var incomingCpu = JsonSerializer.Deserialize<CurvePoint[]>(cpuEl.GetRawText()) ?? throw new InvalidOperationException("커브를 읽지 못했습니다.");
-            var incomingGpu = JsonSerializer.Deserialize<CurvePoint[]>(gpuEl.GetRawText()) ?? throw new InvalidOperationException("커브를 읽지 못했습니다.");
-
-            int maxPercent = quiet ? FanCurveLimits.QuietMaxPercent : FanCurveLimits.CoolMaxPercent;
-            CurvePoint[] validCpu = ValidateCurve(incomingCpu, maxPercent);
-            CurvePoint[] validGpu = ValidateCurve(incomingGpu, maxPercent);
-
-            string path = quiet ? QuietCurveFilePath : CoolCurveFilePath;
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            string temp = path + ".tmp";
-            try { File.WriteAllText(temp, JsonSerializer.Serialize(new FanCurveFile { Cpu = validCpu, Gpu = validGpu })); File.Move(temp, path, true); }
-            finally { if (File.Exists(temp)) File.Delete(temp); }
-
-            lock (_stateLock)
+            try
             {
-                var def = new FanCurveDefinition(validCpu, validGpu);
-                if (quiet) { _quietCurve = def; _quietMode = true; _coolMode = false; }
-                else { _coolCurve = def; _coolMode = true; _quietMode = false; }
-                _lastFanApplyUtc = DateTime.MinValue; _lastFanKeepAliveUtc = DateTime.MinValue;
-                _lastCpuFanRequest = _lastGpuFanRequest = null; _fanError = string.Empty;
+                using var req = new HttpRequestMessage(HttpMethod.Get, GitHubRepoApiUrl);
+                req.Headers.UserAgent.ParseAdd($"OmenMax16_plus/{CurrentAppVersion}");
+
+                using HttpResponseMessage resp = await SharedHttpClient.SendAsync(req);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    if (!silent)
+                    {
+                        AppendLog($"[WARN] 업데이트 확인 응답 실패: HTTP {(int)resp.StatusCode}");
+                    }
+                    return;
+                }
+
+                string json = await resp.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(json);
+                JsonElement root = doc.RootElement;
+
+                string tagName = GetStringProp(root, "tag_name");
+                string htmlUrl = GetStringProp(root, "html_url");
+                string releaseName = GetStringProp(root, "name");
+                string publishedAt = GetStringProp(root, "published_at");
+                string body = GetStringProp(root, "body");
+
+                string cleanLatest = NormalizeVersionString(tagName);
+                string cleanCurrent = NormalizeVersionString(CurrentAppVersion);
+                bool hasUpdate = CompareVersions(cleanLatest, cleanCurrent) > 0;
+
+                _latestUpdateInfo = new UpdateCheckResult
+                {
+                    CurrentVersion = CurrentAppVersion,
+                    LatestVersion = string.IsNullOrWhiteSpace(cleanLatest) ? CurrentAppVersion : cleanLatest,
+                    HasUpdate = hasUpdate,
+                    ReleaseUrl = string.IsNullOrWhiteSpace(htmlUrl) ? GitHubReleasesFallbackUrl : htmlUrl,
+                    ReleaseName = string.IsNullOrWhiteSpace(releaseName) ? $"v{_latestUpdateInfo.LatestVersion}" : releaseName,
+                    PublishedAt = publishedAt,
+                    ReleaseNotes = body
+                };
+
+                if (!silent)
+                {
+                    AppendLog(hasUpdate
+                        ? $"[UPDATE] 새 버전 발견: v{_latestUpdateInfo.LatestVersion} (현재 v{CurrentAppVersion})"
+                        : $"[UPDATE] 최신 버전을 사용 중입니다 (v{CurrentAppVersion})");
+                }
+
+                PushFullStateToUi();
             }
-            PostToWeb(new { cmd = "CURVE_SAVE_RESULT", ok = true, error = "" });
-            SendUIRefresh();
-        }
-        catch (Exception ex) { PostToWeb(new { cmd = "CURVE_SAVE_RESULT", ok = false, error = ex.Message }); }
-    }
-
-    private async void ApplyPreset(HpOmenFanPreset preset)
-    {
-        if (!_fanSupported) { lock (_stateLock) { _fanError = "팬 인터페이스 미지원"; } SendUIRefresh(); return; }
-
-        lock (_stateLock)
-        {
-            _coolMode = preset == HpOmenFanPreset.Performance;
-            _quietMode = preset == HpOmenFanPreset.Quiet;
-            _lastCpuFanRequest = _lastGpuFanRequest = null;
-            _fanDecreaseHoldCount = 0;
-            _lastFanApplyUtc = DateTime.MinValue; _lastFanKeepAliveUtc = DateTime.MinValue;
-            _fanError = string.Empty;
-        }
-        SendUIRefresh();
-
-        if (_fanCommandBusy) return;
-        _fanCommandBusy = true;
-        try
-        {
-            await Task.Run(() =>
+            catch (Exception ex)
             {
-                if (_closing || _monitoringCts.IsCancellationRequested) return;
-                if (!TryWithWmiLock(4000, SyncEcFanStateCore, _monitoringCts.Token) && !_closing && !_monitoringCts.IsCancellationRequested)
-                    lock (_stateLock) { _fanError = "WMI 팬 동기화 실패: 락 획득 시간 초과"; }
+                if (!silent)
+                {
+                    AppendLog($"[WARN] 업데이트 확인 오류: {ex.Message}");
+                }
+            }
+        }
+
+        private static string NormalizeVersionString(string v)
+        {
+            if (string.IsNullOrWhiteSpace(v)) return "0.0.0";
+            string trimmed = v.Trim();
+            if (trimmed.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                trimmed = trimmed.Substring(1);
+            }
+            int dashIdx = trimmed.IndexOf('-');
+            if (dashIdx >= 0)
+            {
+                trimmed = trimmed.Substring(0, dashIdx);
+            }
+            return trimmed;
+        }
+
+        private static int CompareVersions(string a, string b)
+        {
+            var pa = a.Split('.').Select(s => int.TryParse(s, out int n) ? n : 0).ToArray();
+            var pb = b.Split('.').Select(s => int.TryParse(s, out int n) ? n : 0).ToArray();
+            int len = Math.Max(pa.Length, pb.Length);
+            for (int i = 0; i < len; i++)
+            {
+                int va = i < pa.Length ? pa[i] : 0;
+                int vb = i < pb.Length ? pb[i] : 0;
+                if (va != vb) return va.CompareTo(vb);
+            }
+            return 0;
+        }
+
+        private void PushTelemetryToUi()
+        {
+            var payload = new
+            {
+                type = "TELEMETRY_UPDATE",
+                data = new
+                {
+                    cpuUsage = _cpuUsage,
+                    cpuTempC = _cpuTempC,
+                    cpuPowerW = _cpuPowerW,
+                    cpuClockMhz = _cpuClockMhz,
+                    gpuUsage = _gpuUsage,
+                    gpuTempC = _gpuTempC,
+                    gpuPowerW = _gpuPowerW,
+                    gpuClockMhz = _gpuClockMhz,
+                    memoryUsage = _memoryUsage,
+                    memoryUsedGb = _memoryUsedGb,
+                    memoryTotalGb = _memoryTotalGb,
+                    fan1Rpm = _fan1Rpm,
+                    fan2Rpm = _fan2Rpm,
+                    fan1Duty = _fan1Duty,
+                    fan2Duty = _fan2Duty,
+                    fanMode = _fanMode,
+                    performanceMode = _performanceMode,
+                    cpuPl1Watts = _cpuPl1Watts,
+                    cpuPl2Watts = _cpuPl2Watts,
+                    gpuTgpWatts = _gpuTgpWatts
+                }
+            };
+
+            PostJsonToWebView(payload);
+        }
+
+        private void PushProcessListToUi()
+        {
+            List<ProcessSnapshotItem> snapshot;
+            lock (_processListLock)
+            {
+                snapshot = _latestProcessList.ToList();
+            }
+
+            var payload = new
+            {
+                type = "PROCESS_LIST_UPDATE",
+                data = new
+                {
+                    logicalCoreCount = _logicalCoreCount,
+                    processes = snapshot
+                }
+            };
+
+            PostJsonToWebView(payload);
+        }
+
+        private void PushFullStateToUi()
+        {
+            bool isAdmin = false;
+            try
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                var principal = new WindowsPrincipal(identity);
+                isAdmin = principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch
+            {
+                // 무시
+            }
+
+            var payload = new
+            {
+                type = "STATE_SYNC",
+                data = new
+                {
+                    appVersion = CurrentAppVersion,
+                    isAdmin,
+                    platform = _detectedPlatform,
+                    logicalCoreCount = _logicalCoreCount,
+                    taskSchedulerAutoStart = IsTaskSchedulerAutoStartEnabled(),
+                    autoApplyOnStart = _autoApplyOnStart,
+                    performanceMode = _performanceMode,
+                    fanMode = _fanMode,
+                    limits = new
+                    {
+                        cpuMinWatts = _cpuMinWatts,
+                        cpuMaxWatts = _cpuMaxWatts,
+                        gpuMinWatts = _gpuMinWatts,
+                        gpuMaxWatts = _gpuMaxWatts
+                    },
+                    power = new
+                    {
+                        cpuPl1Watts = _cpuPl1Watts,
+                        cpuPl2Watts = _cpuPl2Watts,
+                        gpuTgpWatts = _gpuTgpWatts
+                    },
+                    telemetry = new
+                    {
+                        cpuUsage = _cpuUsage,
+                        cpuTempC = _cpuTempC,
+                        cpuPowerW = _cpuPowerW,
+                        cpuClockMhz = _cpuClockMhz,
+                        gpuUsage = _gpuUsage,
+                        gpuTempC = _gpuTempC,
+                        gpuPowerW = _gpuPowerW,
+                        gpuClockMhz = _gpuClockMhz,
+                        memoryUsage = _memoryUsage,
+                        memoryUsedGb = _memoryUsedGb,
+                        memoryTotalGb = _memoryTotalGb,
+                        fan1Rpm = _fan1Rpm,
+                        fan2Rpm = _fan2Rpm,
+                        fan1Duty = _fan1Duty,
+                        fan2Duty = _fan2Duty
+                    },
+                    presets = _powerPresets,
+                    fanCurve = _fanCurve,
+                    quietFanCurve = _quietFanCurve,
+                    update = _latestUpdateInfo
+                }
+            };
+
+            PostJsonToWebView(payload);
+        }
+
+        private void AppendLog(string message)
+        {
+            string line = $"[{DateTime.Now:HH:mm:ss}] {message}";
+            Debug.WriteLine(line);
+
+            PostJsonToWebView(new
+            {
+                type = "LOG_APPEND",
+                data = new { line }
             });
         }
-        finally { _fanCommandBusy = false; RequestUiRefreshOnUiThread(); }
-    }
 
-    private void CreateTray()
-    {
-        ContextMenuStrip tm = new();
-        tm.Items.Add("열기", null, (_, _) => OpenFromTray());
-        tm.Items.Add("프리셋 전환 + OSD (Fn+P)", null, (_, _) => CyclePresetFromFnP());
-
-        _trayItemMediaHud = new ToolStripMenuItem("뮤직 / 영상 컨트롤 (Alt+V)", null, (_, _) => ToggleOverlay(ref _mediaHud, () => new FormMediaHud(_isDarkTheme)));
-        _trayItemHud = new ToolStripMenuItem("게임 오버레이 HUD (Alt+X)", null, (_, _) => ToggleOverlay(ref _hud, () => new FormGameHud(this, _isDarkTheme)));
-        _trayItemFanAuto = new ToolStripMenuItem("팬: AUTO (균형 커브)", null, (_, _) => ApplyPreset(HpOmenFanPreset.Auto));
-        _trayItemFanQuiet = new ToolStripMenuItem("팬: QUIET (동기화)", null, (_, _) => ApplyPreset(HpOmenFanPreset.Quiet));
-        _trayItemFanCool = new ToolStripMenuItem("팬: COOL (동기화)", null, (_, _) => ApplyPreset(HpOmenFanPreset.Performance));
-        _trayItemPowerEco = new ToolStripMenuItem("프리셋: ECO", null, (_, _) => SelectHardwarePreset("efficient"));
-        _trayItemPowerBalanced = new ToolStripMenuItem("프리셋: BALANCED", null, (_, _) => SelectHardwarePreset("balanced"));
-        _trayItemPowerMax = new ToolStripMenuItem("프리셋: MAX", null, (_, _) => SelectHardwarePreset("performance"));
-
-        tm.Items.AddRange([
-            _trayItemMediaHud, _trayItemHud, new ToolStripSeparator(),
-            _trayItemFanAuto, _trayItemFanQuiet, _trayItemFanCool, new ToolStripSeparator(),
-            _trayItemPowerEco, _trayItemPowerBalanced, _trayItemPowerMax, new ToolStripSeparator()
-        ]);
-        tm.Items.Add("종료", null, (_, _) => { _closing = true; _monitoringCts.Cancel(); Application.Exit(); });
-        tm.Opening += (_, _) => UpdateTrayChecks();
-
-        _tray = new NotifyIcon { Icon = _trayIcon ?? _appIcon ?? SystemIcons.Application, Text = _platform.PlatformFamily, ContextMenuStrip = tm, Visible = true };
-        _tray.MouseClick += (_, ea) =>
+        private void PostJsonToWebView(object obj)
         {
-            if (ea.Button == MouseButtons.Left) { if (Visible && !_isPinnedOpen) Hide(); else OpenFromTray(); }
-        };
-    }
-
-    private void UpdateTrayChecks()
-    {
-        bool cool, quiet; string presetKey;
-        lock (_stateLock) { (cool, quiet) = (_coolMode, _quietMode); }
-        lock (_presetLock) { presetKey = _activePresetKey; }
-        if (_trayItemHud != null) _trayItemHud.Checked = _hud is { IsDisposed: false, Visible: true };
-        if (_trayItemMediaHud != null) _trayItemMediaHud.Checked = _mediaHud is { IsDisposed: false, Visible: true };
-        if (_trayItemFanAuto != null) _trayItemFanAuto.Checked = !cool && !quiet;
-        if (_trayItemFanQuiet != null) _trayItemFanQuiet.Checked = quiet;
-        if (_trayItemFanCool != null) _trayItemFanCool.Checked = cool;
-        if (_trayItemPowerEco != null) _trayItemPowerEco.Checked = presetKey == "efficient";
-        if (_trayItemPowerBalanced != null) _trayItemPowerBalanced.Checked = presetKey == "balanced";
-        if (_trayItemPowerMax != null) _trayItemPowerMax.Checked = presetKey == "performance";
-    }
-
-    private void OpenFromTray() { ApplyWindowSize(); PositionAboveTaskbar(); Show(); Activate(); BringToFront(); SendUIRefresh(); }
-    private void PositionAboveTaskbar()
-    {
-        Rectangle a = Screen.PrimaryScreen?.WorkingArea ?? Screen.FromControl(this).WorkingArea;
-        Location = new Point(a.Left + (a.Width - Width) / 2, a.Bottom - Height - 8);
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        if (!_closing && e.CloseReason == CloseReason.UserClosing)
-        {
-            e.Cancel = true;
-            if (!_isPinnedOpen) Hide();
-            return;
-        }
-
-        _closing = true; _isFormVisible = false; _isWebViewReady = false;
-        _monitoringCts.Cancel();
-        UnregisterGlobalOverlayHotkeys();
-        StopFnPWatcher();
-        _sessionTimer?.Dispose();
-        _omenKeyService.Dispose();
-        _updateService.Dispose();
-
-        PersistSettings(markCleanExit: true);
-        FpsMonitorService.Shutdown();
-        IntelCpuTuningService.Shutdown();
-        AmdCpuTuningService.Shutdown();
-
-        _hud?.Close(); _hud = null;
-        _mediaHud?.Close(); _mediaHud = null;
-        _presetToast?.Close(); _presetToast?.Dispose(); _presetToast = null;
-
-        try
-        {
-            Task.Run(() => TryWithWmiLock(1500, () =>
+            if (!_isWebViewReady || _webView?.CoreWebView2 == null || _isExiting)
             {
-                bool overrideApplied;
-                lock (_stateLock) { overrideApplied = _fanOverrideApplied; }
-                if (overrideApplied) _fanController.TrySetAuto(out _);
-            })).Wait(2000);
+                return;
+            }
+
+            try
+            {
+                string json = JsonSerializer.Serialize(obj);
+                if (InvokeRequired)
+                {
+                    if (!IsDisposed && IsHandleCreated)
+                    {
+                        BeginInvoke(new Action(() =>
+                        {
+                            if (!_isExiting && _webView?.CoreWebView2 != null)
+                            {
+                                _webView.CoreWebView2.PostWebMessageAsString(json);
+                            }
+                        }));
+                    }
+                }
+                else
+                {
+                    _webView.CoreWebView2.PostWebMessageAsString(json);
+                }
+            }
+            catch
+            {
+                // 종료 또는 WebView 해제 시 예외 무시
+            }
         }
-        catch { }
 
-        _hwMonitor?.Dispose();
-        _biosTransport.ResetConnection();
-        _tray?.Dispose(); _trayIcon?.Dispose(); _appIcon?.Dispose();
-        _monitoringCts.Dispose();
-        base.OnFormClosing(e);
-    }
+        private static string NormalizePerformanceMode(string mode)
+        {
+            if (string.IsNullOrWhiteSpace(mode)) return "BALANCED";
+            string u = mode.Trim().ToUpperInvariant();
+            if (u.Contains("ECO") || u.Contains("QUIET") || u.Contains("LOW")) return "ECO";
+            if (u.Contains("MAX") || u.Contains("TURBO") || u.Contains("PERF") || u.Contains("HIGH")) return "MAX";
+            return "BALANCED";
+        }
 
-    private static string FormatHeaderTitle(string? rawTitle)
-    {
-        if (string.IsNullOrWhiteSpace(rawTitle)) return "OMEN MAX 16";
-        string trimmed = rawTitle.Trim();
-        const string anchor = "OMEN MAX 16";
-        int idx = trimmed.IndexOf(anchor, StringComparison.OrdinalIgnoreCase);
-        if (idx >= 0) return trimmed.Substring(idx, anchor.Length).ToUpperInvariant();
-        int sepIdx = trimmed.IndexOfAny(['-', '|', '/', '(']);
-        return (sepIdx > 0 ? trimmed[..sepIdx] : trimmed).Trim().ToUpperInvariant();
-    }
+        private static string NormalizeFanMode(string mode)
+        {
+            if (string.IsNullOrWhiteSpace(mode)) return "AUTO";
+            string u = mode.Trim().ToUpperInvariant();
+            if (u.Contains("MAN")) return "MANUAL";
+            if (u.Contains("QUIET") || u.Contains("ECO") || u.Contains("LOW")) return "QUIET";
+            if (u.Contains("MAX") || u.Contains("TURBO") || u.Contains("FULL")) return "MAX";
+            return "AUTO";
+        }
 
-    private static string GetHtmlContent()
-    {
-        string baseDir = AppContext.BaseDirectory;
-        string[] candidates =
-        [
-            Path.Combine(baseDir, "Forms", "Form.html"),
-            Path.GetFullPath(Path.Combine(baseDir, @"..\..\Forms\Form.html")),
-            Path.GetFullPath(Path.Combine(baseDir, @"..\..\..\Forms\Form.html"))
-        ];
-        return candidates.FirstOrDefault(File.Exists) is string path
-            ? File.ReadAllText(path, Encoding.UTF8)
-            : throw new FileNotFoundException($"Form.html 파일을 찾을 수 없습니다: {candidates[0]}");
+        private static string ExtractStringFromRootOrPayload(JsonElement root, JsonElement payload, params string[] keys)
+        {
+            if (payload.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string k in keys)
+                {
+                    string v = GetStringProp(payload, k);
+                    if (!string.IsNullOrWhiteSpace(v)) return v;
+                }
+            }
+            else if (payload.ValueKind == JsonValueKind.String)
+            {
+                string s = payload.GetString();
+                if (!string.IsNullOrWhiteSpace(s)) return s;
+            }
+
+            foreach (string k in keys)
+            {
+                string v = GetStringProp(root, k);
+                if (!string.IsNullOrWhiteSpace(v)) return v;
+            }
+
+            return string.Empty;
+        }
+
+        private static int ExtractIntFromRootOrPayload(JsonElement root, JsonElement payload, int fallback, params string[] keys)
+        {
+            if (payload.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string k in keys)
+                {
+                    if (TryGetIntProp(payload, k, out int val)) return val;
+                }
+            }
+            else if (payload.ValueKind == JsonValueKind.Number && payload.TryGetInt32(out int numVal))
+            {
+                return numVal;
+            }
+
+            foreach (string k in keys)
+            {
+                if (TryGetIntProp(root, k, out int val)) return val;
+            }
+
+            return fallback;
+        }
+
+        private static int ExtractIntFromElement(JsonElement elem, int fallback, params string[] keys)
+        {
+            if (elem.ValueKind != JsonValueKind.Object) return fallback;
+            foreach (string k in keys)
+            {
+                if (TryGetIntProp(elem, k, out int val)) return val;
+            }
+            return fallback;
+        }
+
+        private static bool? ExtractBoolFromRootOrPayload(JsonElement root, JsonElement payload, params string[] keys)
+        {
+            if (payload.ValueKind == JsonValueKind.True) return true;
+            if (payload.ValueKind == JsonValueKind.False) return false;
+
+            if (payload.ValueKind == JsonValueKind.Object)
+            {
+                foreach (string k in keys)
+                {
+                    if (TryGetBoolProp(payload, k, out bool b)) return b;
+                }
+            }
+
+            foreach (string k in keys)
+            {
+                if (TryGetBoolProp(root, k, out bool b)) return b;
+            }
+
+            return null;
+        }
+
+        private static string GetStringProp(JsonElement obj, string name)
+        {
+            if (obj.ValueKind != JsonValueKind.Object) return string.Empty;
+            if (!obj.TryGetProperty(name, out JsonElement prop)) return string.Empty;
+            return prop.ValueKind == JsonValueKind.String ? (prop.GetString() ?? string.Empty) : prop.ToString();
+        }
+
+        private static bool TryGetIntProp(JsonElement obj, string name, out int value)
+        {
+            value = 0;
+            if (obj.ValueKind != JsonValueKind.Object) return false;
+            if (!obj.TryGetProperty(name, out JsonElement prop)) return false;
+
+            if (prop.ValueKind == JsonValueKind.Number)
+            {
+                if (prop.TryGetInt32(out value)) return true;
+                if (prop.TryGetDouble(out double d))
+                {
+                    value = (int)Math.Round(d);
+                    return true;
+                }
+            }
+            else if (prop.ValueKind == JsonValueKind.String)
+            {
+                if (int.TryParse(prop.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out value)) return true;
+                if (double.TryParse(prop.GetString(), NumberStyles.Any, CultureInfo.InvariantCulture, out double d))
+                {
+                    value = (int)Math.Round(d);
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryGetBoolProp(JsonElement obj, string name, out bool value)
+        {
+            value = false;
+            if (obj.ValueKind != JsonValueKind.Object) return false;
+            if (!obj.TryGetProperty(name, out JsonElement prop)) return false;
+
+            if (prop.ValueKind == JsonValueKind.True)
+            {
+                value = true;
+                return true;
+            }
+            if (prop.ValueKind == JsonValueKind.False)
+            {
+                value = false;
+                return true;
+            }
+            if (prop.ValueKind == JsonValueKind.String && bool.TryParse(prop.GetString(), out value))
+            {
+                return true;
+            }
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int n))
+            {
+                value = n != 0;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static int Clamp(int val, int min, int max) => val < min ? min : (val > max ? max : val);
+
+        private static double ClampDouble(double val, double min, double max) => val < min ? min : (val > max ? max : val);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
+        private void FormMain_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            if (!_isExiting && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                if (_trayIcon != null)
+                {
+                    _trayIcon.Visible = true;
+                }
+                return;
+            }
+
+            _isExiting = true;
+            _isWebViewReady = false;
+
+            CancellationTokenSource ctsToDispose = _monitoringCts;
+            _monitoringCts = null;
+
+            if (ctsToDispose != null)
+            {
+                try
+                {
+                    ctsToDispose.Cancel();
+                }
+                catch
+                {
+                    // 무시
+                }
+
+                try
+                {
+                    var runningTasks = new List<Task>();
+                    if (_hardwareLoopTask != null) runningTasks.Add(_hardwareLoopTask);
+                    if (_processLoopTask != null) runningTasks.Add(_processLoopTask);
+                    if (runningTasks.Count > 0)
+                    {
+                        Task.WaitAll(runningTasks.ToArray(), TimeSpan.FromSeconds(1));
+                    }
+                }
+                catch
+                {
+                    // 취소 대기 예외 무시
+                }
+                finally
+                {
+                    ctsToDispose.Dispose();
+                }
+            }
+
+            _cpuCounter?.Dispose();
+            _gpu3dCounter?.Dispose();
+            _gpuCopyCounter?.Dispose();
+            _gpuVideoCounter?.Dispose();
+            _gpuComputeCounter?.Dispose();
+            _pollingSemaphore?.Dispose();
+
+            if (_trayIcon != null)
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+            }
+            _trayMenu?.Dispose();
+        }
     }
 }
